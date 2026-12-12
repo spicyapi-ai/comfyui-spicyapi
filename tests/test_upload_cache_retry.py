@@ -1,0 +1,391 @@
+"""Tests for automatic upload-cache invalidation and retry on expired/spent reference assets."""
+
+from __future__ import annotations
+
+import sys
+import types
+import unittest
+from unittest import mock
+
+try:
+    import aiohttp  # noqa: F401
+except ImportError:  # pragma: no cover
+    aiohttp = None
+
+if aiohttp is not None:
+    from spicyapi_nodes.client import SpicyApiError
+    from spicyapi_nodes.fields import FieldSpec, OutputPlan
+
+
+def _install_comfy_stubs(test: unittest.TestCase):
+    class _Input:
+        def __init__(self, kind, name, **kwargs):
+            self.kind = kind
+            self.name = name
+            self.kwargs = kwargs
+
+    class _Output:
+        def __init__(self, kind, name, **kwargs):
+            self.kind = kind
+            self.name = name
+            self.kwargs = kwargs
+
+    def _make_type(kind):
+        return types.SimpleNamespace(
+            Input=lambda name, **kw: _Input(kind, name, **kw),
+            Output=lambda name, **kw: _Output(kind, name, **kw),
+        )
+
+    class _Schema:
+        def __init__(self, **kwargs):
+            self.__dict__.update(kwargs)
+
+    class _ComfyNode:
+        hidden = None
+
+        @classmethod
+        def GET_SCHEMA(cls):
+            return cls.define_schema()
+
+    class _NodeOutput:
+        def __init__(self, *values):
+            self.values = values
+
+    class _ExecutionBlocker:
+        def __init__(self, message):
+            self.message = message
+
+    io_stub = types.SimpleNamespace(
+        ComfyNode=_ComfyNode,
+        Schema=_Schema,
+        NodeOutput=_NodeOutput,
+        Custom=lambda kind: _make_type(kind),
+        Image=_make_type("image"),
+        Video=_make_type("video"),
+        Audio=_make_type("audio"),
+        Mask=_make_type("mask"),
+        Combo=_make_type("combo"),
+        String=_make_type("string"),
+        Int=_make_type("int"),
+        Float=_make_type("float"),
+        Boolean=_make_type("bool"),
+        Autogrow=types.SimpleNamespace(
+            Input=lambda name, **kw: _Input("autogrow", name, **kw),
+            TemplatePrefix=lambda *a, **kw: (a, kw),
+        ),
+        Hidden=types.SimpleNamespace(unique_id="unique_id"),
+        ControlAfterGenerate=types.SimpleNamespace(fixed="fixed"),
+        NumberDisplay=types.SimpleNamespace(slider="slider"),
+    )
+
+    comfy_api = types.ModuleType("comfy_api")
+    comfy_api_latest = types.ModuleType("comfy_api.latest")
+    comfy_api_latest.io = io_stub
+    comfy_exec = types.ModuleType("comfy_execution")
+    comfy_exec_utils = types.ModuleType("comfy_execution.graph_utils")
+    comfy_exec_utils.ExecutionBlocker = _ExecutionBlocker
+    media_stub = types.ModuleType("spicyapi_nodes.media")
+    media_stub.decode_video = lambda blob: {"decoded_video": blob}
+    media_stub.decode_images = lambda blobs: ({"decoded_images": blobs}, None)
+    media_stub.split_image_batch = lambda img: [img] if img is not None else []
+    media_stub.encode_image = lambda img: (b"img-bytes", "image/png")
+    media_stub.encode_video = lambda vid: (b"vid-bytes", "video/mp4")
+
+    patch = mock.patch.dict(
+        sys.modules,
+        {
+            "comfy_api": comfy_api,
+            "comfy_api.latest": comfy_api_latest,
+            "comfy_execution": comfy_exec,
+            "comfy_execution.graph_utils": comfy_exec_utils,
+            "spicyapi_nodes.media": media_stub,
+        },
+    )
+    patch.start()
+    test.addCleanup(patch.stop)
+    sys.modules.pop("spicyapi_nodes.nodes", None)
+    import spicyapi_nodes.nodes as nodes_mod
+
+    test.addCleanup(lambda: sys.modules.pop("spicyapi_nodes.nodes", None))
+    nodes_mod._upload_cache.clear()
+    test.addCleanup(nodes_mod._upload_cache.clear)
+    return nodes_mod
+
+
+@unittest.skipIf(aiohttp is None, "aiohttp is not installed")
+class UploadCacheRetryTest(unittest.IsolatedAsyncioTestCase):
+    async def test_run_model_evicts_and_reuploads_when_quote_rejects_spent_cached_asset(self):
+        nodes = _install_comfy_stubs(self)
+        upload_uris = iter(["spicy://f/fil_1", "spicy://f/fil_2"])
+        quoted_payloads: list[dict] = []
+        created_payloads: list[dict] = []
+
+        class FakeClient:
+            def __init__(self, api_key, base_url, interrupt_check=None):
+                self.api_key = api_key
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return None
+
+            async def upload(self, data, content_type):
+                return next(upload_uris)
+
+            async def quote(self, model_id, payload):
+                quoted_payloads.append(dict(payload))
+                if payload["reference_image_urls"] == ["spicy://f/fil_1"] and len(quoted_payloads) >= 2:
+                    # Simulate delete-after-use: fil_1 was spent after the first run.
+                    raise SpicyApiError("Reference asset is not ready yet or has expired", status=400, code=400)
+                return {"quoteId": f"q_{len(quoted_payloads)}", "estimatedCost": "0.04"}
+
+            async def create_task(self, model_id, payload, **kwargs):
+                created_payloads.append(dict(payload))
+                return {"taskId": f"tsk_{len(created_payloads)}"}
+
+            async def wait_for_task(self, task_id, **kwargs):
+                return {
+                    "taskId": task_id,
+                    "state": "succeeded",
+                    "settled": True,
+                    "cost": "0.04",
+                    "output": {"assets": [{"mime": "image/png", "url": "https://files.test/out.png"}]},
+                }
+
+            async def download(self, url):
+                return b"png-bytes"
+
+        spec_refs = FieldSpec(name="reference_image_urls", label="reference images", kind="images", required=True)
+        spec_prompt = FieldSpec(name="prompt", label="prompt", kind="string", required=True)
+        model = {"model": "bytedance/seedream-5.5/edit"}
+        plan = OutputPlan(primary="image", alpha=False, last_frame=False)
+
+        with (
+            mock.patch.object(nodes, "SpicyClient", FakeClient),
+            mock.patch.object(nodes.config, "get_api_key", return_value=("sp_live_test", "file")),
+            mock.patch.object(nodes.config, "get_base_url", return_value="https://api.test"),
+            mock.patch.object(nodes.config, "get_max_cost_per_run", return_value=None),
+            mock.patch.object(nodes.media, "split_image_batch", side_effect=lambda x: [x]),
+            mock.patch.object(nodes.media, "encode_image", return_value=(b"same-image-bytes", "image/png")),
+            mock.patch.object(nodes.media, "decode_images", return_value=("IMG", None)),
+        ):
+            # First run: fresh upload fil_1 -> succeeds and caches fil_1.
+            out1 = await nodes.run_model(
+                model, [spec_refs, spec_prompt], plan, "n1", {"reference_image_urls": {"r0": "img"}, "prompt": "a"}
+            )
+            self.assertEqual(out1, ["IMG", "tsk_1"])
+            # Second consecutive run: hits cached fil_1 -> quote 400 -> evicts, re-uploads fil_2, retries & succeeds.
+            out2 = await nodes.run_model(
+                model, [spec_refs, spec_prompt], plan, "n1", {"reference_image_urls": {"r0": "img"}, "prompt": "b"}
+            )
+            self.assertEqual(out2, ["IMG", "tsk_2"])
+
+        self.assertEqual(
+            [p["reference_image_urls"] for p in quoted_payloads],
+            [["spicy://f/fil_1"], ["spicy://f/fil_1"], ["spicy://f/fil_2"]],
+        )
+        self.assertEqual(
+            [p["reference_image_urls"] for p in created_payloads],
+            [["spicy://f/fil_1"], ["spicy://f/fil_2"]],
+        )
+
+    async def test_run_model_retries_with_new_idempotency_key_when_submit_rejects_cached_asset(self):
+        nodes = _install_comfy_stubs(self)
+        upload_uris = iter(["spicy://f/fil_old", "spicy://f/fil_new"])
+        seen_keys: list[str] = []
+
+        class FakeClient:
+            def __init__(self, api_key, base_url, interrupt_check=None):
+                self.api_key = api_key
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return None
+
+            async def upload(self, data, content_type):
+                return next(upload_uris)
+
+            async def quote(self, model_id, payload):
+                return {"quoteId": "q_1", "estimatedCost": "0.04"}
+
+            async def create_task(self, model_id, payload, **kwargs):
+                seen_keys.append(kwargs["idempotency_key"])
+                if payload["image_url"] == "spicy://f/fil_old":
+                    raise SpicyApiError("localized expired reference asset error", status=400, code=400)
+                return {"taskId": "tsk_ok"}
+
+            async def wait_for_task(self, task_id, **kwargs):
+                return {
+                    "taskId": task_id,
+                    "state": "succeeded",
+                    "settled": True,
+                    "cost": "0.04",
+                    "output": {"assets": [{"mime": "image/png", "url": "https://files.test/out.png"}]},
+                }
+
+            async def download(self, url):
+                return b"png-bytes"
+
+        spec_img = FieldSpec(name="image_url", label="image", kind="image", required=True)
+        model = {"model": "google/nano-banana-3/edit"}
+        plan = OutputPlan(primary="image", alpha=False, last_frame=False)
+
+        with (
+            mock.patch.object(nodes, "SpicyClient", FakeClient),
+            mock.patch.object(nodes.config, "get_api_key", return_value=("sp_live_test", "file")),
+            mock.patch.object(nodes.config, "get_base_url", return_value="https://api.test"),
+            mock.patch.object(nodes.config, "get_max_cost_per_run", return_value=None),
+            mock.patch.object(nodes.media, "split_image_batch", side_effect=lambda x: [x]),
+            mock.patch.object(nodes.media, "encode_image", return_value=(b"img-bytes", "image/png")),
+            mock.patch.object(nodes.media, "decode_images", return_value=("IMG", None)),
+        ):
+            # Seed cache with fil_old from an earlier run.
+            fake = FakeClient("sp_live_test", "https://api.test")
+            self.assertEqual(await nodes._upload(fake, b"img-bytes", "image/png"), "spicy://f/fil_old")
+
+            out = await nodes.run_model(model, [spec_img], plan, "n2", {"image_url": "img"})
+            self.assertEqual(out, ["IMG", "tsk_ok"])
+
+        self.assertEqual(len(seen_keys), 2)
+        self.assertNotEqual(seen_keys[0], seen_keys[1])
+
+    async def test_run_model_does_not_retry_40004_or_loop_on_fresh_upload_400(self):
+        nodes = _install_comfy_stubs(self)
+        uploads = 0
+        quotes = 0
+
+        class FakeClient:
+            def __init__(self, api_key, base_url, interrupt_check=None):
+                self.api_key = api_key
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return None
+
+            async def upload(self, data, content_type):
+                nonlocal uploads
+                uploads += 1
+                return f"spicy://f/fil_{uploads}"
+
+            async def quote(self, model_id, payload):
+                nonlocal quotes
+                quotes += 1
+                if model_id == "m/bad-combo":
+                    raise SpicyApiError("unsupported combo", status=400, code=40004)
+                raise SpicyApiError("bad prompt parameter", status=400, code=400)
+
+        spec_img = FieldSpec(name="image_url", label="image", kind="image", required=True)
+        plan = OutputPlan(primary="image", alpha=False, last_frame=False)
+
+        with (
+            mock.patch.object(nodes, "SpicyClient", FakeClient),
+            mock.patch.object(nodes.config, "get_api_key", return_value=("sp_live_test", "file")),
+            mock.patch.object(nodes.config, "get_base_url", return_value="https://api.test"),
+            mock.patch.object(nodes.config, "get_max_cost_per_run", return_value=None),
+            mock.patch.object(nodes.media, "split_image_batch", side_effect=lambda x: [x]),
+            mock.patch.object(nodes.media, "encode_image", return_value=(b"img-bytes", "image/png")),
+        ):
+            # Pre-seed cache with fil_1.
+            fake = FakeClient("sp_live_test", "https://api.test")
+            await nodes._upload(fake, b"img-bytes", "image/png")
+            self.assertEqual(uploads, 1)
+
+            # 40004 must never trigger a re-upload.
+            with self.assertRaises(SpicyApiError) as ctx1:
+                await nodes.run_model({"model": "m/bad-combo"}, [spec_img], plan, "n3", {"image_url": "img"})
+            self.assertEqual(ctx1.exception.code, 40004)
+            self.assertEqual(uploads, 1)
+            self.assertEqual(quotes, 1)
+
+            # Plain 400 on cached upload retries exactly once, then raises without looping.
+            with self.assertRaises(SpicyApiError) as ctx2:
+                await nodes.run_model({"model": "m/bad-prompt"}, [spec_img], plan, "n3", {"image_url": "img"})
+            self.assertEqual(ctx2.exception.code, 400)
+            self.assertEqual(uploads, 2)
+            self.assertEqual(quotes, 3)
+
+    async def test_workflow_and_chat_evict_and_reupload_on_stale_cached_asset(self):
+        nodes = _install_comfy_stubs(self)
+        upload_uris = iter(["spicy://f/wf_old", "spicy://f/wf_new", "spicy://f/chat_old", "spicy://f/chat_new"])
+        workflow_urls: list[str] = []
+        chat_urls: list[str] = []
+
+        class FakeClient:
+            def __init__(self, api_key, base_url, interrupt_check=None):
+                self.api_key = api_key
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return None
+
+            async def upload(self, data, content_type):
+                return next(upload_uris)
+
+            async def run_workflow(self, preset, payload, *, idempotency_key):
+                workflow_urls.append(payload["image_url"])
+                if payload["image_url"] == "spicy://f/wf_old":
+                    raise SpicyApiError("Reference asset is not ready yet or has expired", status=400, code=400)
+                return {"workflowId": "wfr_ok"}
+
+            async def wait_for_workflow(self, workflow_id, **kwargs):
+                return {
+                    "workflowId": workflow_id,
+                    "state": "succeeded",
+                    "output": {"assets": [{"mime": "image/png", "url": "https://files.test/out.png"}]},
+                }
+
+            async def download(self, url):
+                return b"png-bytes"
+
+            async def chat_completion(self, body, *, idempotency_key):
+                url = body["messages"][0]["content"][1]["image_url"]["url"]
+                chat_urls.append(url)
+                if url == "spicy://f/chat_old":
+                    raise SpicyApiError("Reference asset is not ready yet or has expired", status=400, code=None)
+                return {"choices": [{"message": {"content": "ok"}}], "usage": {"total_tokens": 5}}
+
+        with (
+            mock.patch.object(nodes, "SpicyClient", FakeClient),
+            mock.patch.object(nodes.config, "get_api_key", return_value=("sp_live_test", "file")),
+            mock.patch.object(nodes.config, "get_base_url", return_value="https://api.test"),
+            mock.patch.object(nodes.media, "split_image_batch", side_effect=lambda x: [x]),
+            mock.patch.object(nodes.media, "decode_images", return_value=("IMG", None)),
+        ):
+            fake = FakeClient("sp_live_test", "https://api.test")
+            # Seed workflow image cache
+            with mock.patch.object(nodes.media, "encode_image", return_value=(b"wf-bytes", "image/png")):
+                self.assertEqual(await nodes._upload(fake, b"wf-bytes", "image/png"), "spicy://f/wf_old")
+                wf_out = await nodes.run_workflow_preset(
+                    preset="image-to-4k-upscale", prompt="upscale", image="img", node_id="n4"
+                )
+                self.assertEqual(wf_out[3], "wfr_ok")
+
+            # Seed chat image cache
+            chat_cls = nodes.make_chat_node([{"model": "deepseek/v4.1-flash/chat"}])
+            self.assertIsNotNone(chat_cls)
+            with mock.patch.object(nodes.media, "encode_image", return_value=(b"chat-bytes", "image/png")):
+                self.assertEqual(await nodes._upload(fake, b"chat-bytes", "image/png"), "spicy://f/chat_old")
+                chat_out = await chat_cls.execute(
+                    model="deepseek/v4.1-flash/chat",
+                    prompt="describe",
+                    system="",
+                    max_tokens=100,
+                    temperature=-1.0,
+                    seed=0,
+                    images={"image_0": "img"},
+                )
+                self.assertEqual(chat_out.values, ("ok",))
+
+        self.assertEqual(workflow_urls, ["spicy://f/wf_old", "spicy://f/wf_new"])
+        self.assertEqual(chat_urls, ["spicy://f/chat_old", "spicy://f/chat_new"])
+
+
+if __name__ == "__main__":
+    unittest.main()

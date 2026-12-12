@@ -97,15 +97,42 @@ def _money(value: Any) -> Decimal | None:
         return None
 
 
-async def _upload(client: SpicyClient, data: bytes, content_type: str) -> str:
+async def _upload(
+    client: SpicyClient,
+    data: bytes,
+    content_type: str,
+    *,
+    reused_cache: set[tuple[str, str]] | None = None,
+) -> str:
     account = hashlib.sha256(client.api_key.encode()).hexdigest()[:16]
     digest = hashlib.sha256(data).hexdigest()
-    cached = _upload_cache.get((account, digest))
+    key = (account, digest)
+    cached = _upload_cache.get(key)
     if cached and time.time() - cached[1] < UPLOAD_CACHE_SECONDS:
+        if reused_cache is not None:
+            reused_cache.add(key)
         return cached[0]
     uri = await client.upload(data, content_type)
-    _upload_cache[(account, digest)] = (uri, time.time())
+    _upload_cache[key] = (uri, time.time())
     return uri
+
+
+def _is_stale_upload_error(error: SpicyApiError) -> bool:
+    """True when a plain HTTP 400 may mean a cached ``spicy://`` upload expired or was purged after use.
+
+    SpicyAPI localises error messages to the account's API error language, so we never branch on the
+    message text. Specific business codes such as 40004 (unsupported parameter combination) are left
+    alone.
+    """
+    return error.status == 400 and error.code in (None, 400)
+
+
+def _evict_cached_uploads(keys: set[tuple[str, str]]) -> bool:
+    removed = False
+    for key in keys:
+        if _upload_cache.pop(key, None) is not None:
+            removed = True
+    return removed
 
 
 def _content_type_for_path(path: str) -> str:
@@ -157,29 +184,39 @@ def _socket_values(value: Any) -> list[Any]:
     return [value]
 
 
-async def _field_value(client: SpicyClient, spec: FieldSpec, raw: Any) -> Any:
+async def _field_value(
+    client: SpicyClient,
+    spec: FieldSpec,
+    raw: Any,
+    *,
+    reused_cache: set[tuple[str, str]] | None = None,
+) -> Any:
     if spec.kind == "image":
         pictures = media.split_image_batch(raw)
         if not pictures:
             return OMIT
         if len(pictures) > 1:
             log.info("SpicyAPI: '%s' takes one image; using the first of %d", spec.label, len(pictures))
-        return await _upload(client, *media.encode_image(pictures[0]))
+        return await _upload(client, *media.encode_image(pictures[0]), reused_cache=reused_cache)
     if spec.kind == "images":
         pictures = [p for value in _socket_values(raw) for p in media.split_image_batch(value)]
         if not pictures:
             return OMIT
-        return [await _upload(client, *media.encode_image(p)) for p in pictures]
+        return [await _upload(client, *media.encode_image(p), reused_cache=reused_cache) for p in pictures]
     if spec.kind == "video":
-        return OMIT if raw is None else await _upload(client, *media.encode_video(raw))
+        return OMIT if raw is None else await _upload(client, *media.encode_video(raw), reused_cache=reused_cache)
     if spec.kind == "videos":
         clips = _socket_values(raw)
-        return [await _upload(client, *media.encode_video(c)) for c in clips] if clips else OMIT
+        return (
+            [await _upload(client, *media.encode_video(c), reused_cache=reused_cache) for c in clips] if clips else OMIT
+        )
     if spec.kind == "audio":
-        return OMIT if raw is None else await _upload(client, *media.encode_audio(raw))
+        return OMIT if raw is None else await _upload(client, *media.encode_audio(raw), reused_cache=reused_cache)
     if spec.kind == "audios":
         clips = _socket_values(raw)
-        return [await _upload(client, *media.encode_audio(c)) for c in clips] if clips else OMIT
+        return (
+            [await _upload(client, *media.encode_audio(c), reused_cache=reused_cache) for c in clips] if clips else OMIT
+        )
     if spec.kind == "loras":
         return list(raw) if raw else OMIT
     if spec.kind == "file":
@@ -191,7 +228,7 @@ async def _field_value(client: SpicyClient, spec: FieldSpec, raw: Any) -> Any:
         path = _input_file(text)
         with open(path, "rb") as handle:
             data = handle.read()
-        return await _upload(client, data, _content_type_for_path(path))
+        return await _upload(client, data, _content_type_for_path(path), reused_cache=reused_cache)
     value = widget_to_value(spec, raw)
     if value is not OMIT and spec.kind == "string" and spec.required and not str(value).strip():
         raise ValueError(f"'{spec.label}' is required")
@@ -415,13 +452,29 @@ async def run_model(
     started = time.monotonic()
     async with SpicyClient(api_key, config.get_base_url(), interrupt_check=_interrupt_check) as client:
         _show(node_id, "Preparing inputs...")
-        payload: dict[str, Any] = {}
-        for spec in specs:
-            value = await _field_value(client, spec, values.get(spec.name))
-            if value is not OMIT:
-                payload[spec.name] = value
 
-        quote = await _quote_within_limit(client, model_id, payload)
+        async def build_payload(reused: set[tuple[str, str]]) -> dict[str, Any]:
+            built: dict[str, Any] = {}
+            for spec in specs:
+                value = await _field_value(client, spec, values.get(spec.name), reused_cache=reused)
+                if value is not OMIT:
+                    built[spec.name] = value
+            return built
+
+        reused_cache: set[tuple[str, str]] = set()
+        payload = await build_payload(reused_cache)
+
+        try:
+            quote = await _quote_within_limit(client, model_id, payload)
+        except SpicyApiError as error:
+            if not (_is_stale_upload_error(error) and _evict_cached_uploads(reused_cache)):
+                raise
+            log.info("SpicyAPI: cached reference upload rejected during quote; re-uploading inputs once")
+            _show(node_id, "Re-uploading inputs...")
+            reused_cache = set()
+            payload = await build_payload(reused_cache)
+            quote = await _quote_within_limit(client, model_id, payload)
+
         estimated = str(quote.get("estimatedCost") or "")
         _show(node_id, f"Submitting. Estimated {format_usd(estimated)}")
 
@@ -435,19 +488,34 @@ async def run_model(
                 expected_cost=estimated or None,
             )
         except SpicyApiError as error:
-            if error.code != 40901:
+            if error.code == 40901:
+                # The price moved between quote and submit: quote again and resend under the same
+                # key, so a task the server did accept is recovered rather than created twice.
+                quote = await _quote_within_limit(client, model_id, payload)
+                estimated = str(quote.get("estimatedCost") or "")
+                task = await client.create_task(
+                    model_id,
+                    payload,
+                    idempotency_key=idempotency_key,
+                    quote_id=quote.get("quoteId"),
+                    expected_cost=estimated or None,
+                )
+            elif _is_stale_upload_error(error) and _evict_cached_uploads(reused_cache):
+                log.info("SpicyAPI: cached reference upload rejected during submit; re-uploading inputs once")
+                _show(node_id, "Re-uploading inputs...")
+                payload = await build_payload(set())
+                quote = await _quote_within_limit(client, model_id, payload)
+                estimated = str(quote.get("estimatedCost") or "")
+                _show(node_id, f"Submitting. Estimated {format_usd(estimated)}")
+                task = await client.create_task(
+                    model_id,
+                    payload,
+                    idempotency_key=str(uuid.uuid4()),
+                    quote_id=quote.get("quoteId"),
+                    expected_cost=estimated or None,
+                )
+            else:
                 raise
-            # The price moved between quote and submit: quote again and resend under the same
-            # key, so a task the server did accept is recovered rather than created twice.
-            quote = await _quote_within_limit(client, model_id, payload)
-            estimated = str(quote.get("estimatedCost") or "")
-            task = await client.create_task(
-                model_id,
-                payload,
-                idempotency_key=idempotency_key,
-                quote_id=quote.get("quoteId"),
-                expected_cost=estimated or None,
-            )
         task_id = str(task.get("taskId") or "")
 
         def on_poll(record: dict[str, Any], elapsed: float) -> None:
@@ -574,31 +642,47 @@ async def run_workflow_preset(
     expected_media = preset_media_kind(preset)
     async with SpicyClient(api_key, config.get_base_url(), interrupt_check=_interrupt_check) as client:
         _show(node_id, f"Preparing {preset}...")
-        resolved_media_url = str(media_url or "").strip()
-        if expected_media == "image" and image is not None:
-            pictures = media.split_image_batch(image)
-            if pictures:
-                if len(pictures) > 1:
-                    log.info("SpicyAPI: workflow '%s' takes one image; using the first of %d", preset, len(pictures))
-                resolved_media_url = await _upload(client, *media.encode_image(pictures[0]))
-        elif expected_media == "video" and video is not None:
-            resolved_media_url = await _upload(client, *media.encode_video(video))
 
-        payload = build_workflow_input(
-            preset,
-            prompt=prompt,
-            media_url=resolved_media_url,
-            edit_prompt=edit_prompt,
-            video_prompt=video_prompt,
-            aspect_ratio=aspect_ratio,
-            resolution=resolution,
-            duration_seconds=duration_seconds,
-            generate_audio=generate_audio,
-            extra_options_json=extra_options_json,
-        )
+        async def build_payload(reused: set[tuple[str, str]]) -> dict[str, Any]:
+            resolved_media_url = str(media_url or "").strip()
+            if expected_media == "image" and image is not None:
+                pictures = media.split_image_batch(image)
+                if pictures:
+                    if len(pictures) > 1:
+                        log.info(
+                            "SpicyAPI: workflow '%s' takes one image; using the first of %d", preset, len(pictures)
+                        )
+                    resolved_media_url = await _upload(client, *media.encode_image(pictures[0]), reused_cache=reused)
+            elif expected_media == "video" and video is not None:
+                resolved_media_url = await _upload(client, *media.encode_video(video), reused_cache=reused)
+
+            return build_workflow_input(
+                preset,
+                prompt=prompt,
+                media_url=resolved_media_url,
+                edit_prompt=edit_prompt,
+                video_prompt=video_prompt,
+                aspect_ratio=aspect_ratio,
+                resolution=resolution,
+                duration_seconds=duration_seconds,
+                generate_audio=generate_audio,
+                extra_options_json=extra_options_json,
+            )
+
+        reused_cache: set[tuple[str, str]] = set()
+        payload = await build_payload(reused_cache)
 
         _show(node_id, f"Starting {preset}...")
-        created = await client.run_workflow(preset, payload, idempotency_key=str(uuid.uuid4()))
+        try:
+            created = await client.run_workflow(preset, payload, idempotency_key=str(uuid.uuid4()))
+        except SpicyApiError as error:
+            if not (_is_stale_upload_error(error) and _evict_cached_uploads(reused_cache)):
+                raise
+            log.info("SpicyAPI: cached workflow upload rejected; re-uploading input once")
+            _show(node_id, "Re-uploading inputs...")
+            payload = await build_payload(set())
+            _show(node_id, f"Starting {preset}...")
+            created = await client.run_workflow(preset, payload, idempotency_key=str(uuid.uuid4()))
         workflow_id = str(created.get("workflowId") or "")
         if not workflow_id:
             raise SpicyApiError("workflow run started without returning a workflowId")
@@ -948,20 +1032,35 @@ def make_chat_node(chat_models: list[dict[str, Any]]) -> type[io.ComfyNode] | No
                 raise ValueError("The prompt is empty.")
             node_id = cls.hidden.unique_id if cls.hidden is not None else None
             async with SpicyClient(api_key, config.get_base_url(), interrupt_check=_interrupt_check) as client:
-                content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
                 pictures = [p for v in _socket_values(images) for p in media.split_image_batch(v)]
-                for picture in pictures:
-                    uri = await _upload(client, *media.encode_image(picture))
-                    content.append({"type": "image_url", "image_url": {"url": uri}})
-                messages: list[dict[str, Any]] = []
-                if system.strip():
-                    messages.append({"role": "system", "content": system})
-                messages.append({"role": "user", "content": content if pictures else prompt})
-                body: dict[str, Any] = {"model": model, "messages": messages, "max_tokens": max_tokens}
-                if temperature >= 0:
-                    body["temperature"] = temperature
+
+                async def build_body(reused: set[tuple[str, str]]) -> dict[str, Any]:
+                    content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
+                    for picture in pictures:
+                        uri = await _upload(client, *media.encode_image(picture), reused_cache=reused)
+                        content.append({"type": "image_url", "image_url": {"url": uri}})
+                    messages: list[dict[str, Any]] = []
+                    if system.strip():
+                        messages.append({"role": "system", "content": system})
+                    messages.append({"role": "user", "content": content if pictures else prompt})
+                    built: dict[str, Any] = {"model": model, "messages": messages, "max_tokens": max_tokens}
+                    if temperature >= 0:
+                        built["temperature"] = temperature
+                    return built
+
+                reused_cache: set[tuple[str, str]] = set()
+                body = await build_body(reused_cache)
                 _show(node_id, "Asking...")
-                answer = await client.chat_completion(body, idempotency_key=str(uuid.uuid4()))
+                try:
+                    answer = await client.chat_completion(body, idempotency_key=str(uuid.uuid4()))
+                except SpicyApiError as error:
+                    if not (_is_stale_upload_error(error) and _evict_cached_uploads(reused_cache)):
+                        raise
+                    log.info("SpicyAPI: cached chat image rejected; re-uploading inputs once")
+                    _show(node_id, "Re-uploading inputs...")
+                    body = await build_body(set())
+                    _show(node_id, "Asking...")
+                    answer = await client.chat_completion(body, idempotency_key=str(uuid.uuid4()))
             choices = answer.get("choices") or []
             message = (choices[0] or {}).get("message") if choices else None
             text = (message or {}).get("content") if isinstance(message, dict) else None

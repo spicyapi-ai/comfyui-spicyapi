@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.7
+
+- Automatically invalidate and re-upload cached reference images, videos, and audio when SpicyAPI
+  rejects a cached `spicy://` reference asset as expired or already purged after use (for example
+  when an account sets Uploaded Inputs retention to delete immediately after use). Works across
+  media model nodes, managed workflows, and SpicyAPI Chat without requiring a ComfyUI restart.
+- Added the `SpicyAPI Workflow Run` node for official managed multi-step workflow presets
+  (`image-to-video-hd`, `image-to-4k-upscale`, `video-extend-hd`) and flagship example workflows.
+
 ## 0.1.6
 
 - Settings are harder to change from outside the settings panel. Saving or removing the key and
