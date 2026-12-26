@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
@@ -11,7 +12,10 @@ import os
 import re
 import time
 import uuid
+from collections import OrderedDict
+from collections.abc import Callable
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from typing import Any
 
 from comfy_api.latest import io
@@ -64,13 +68,16 @@ NO_KEY_MESSAGE = (
     "the workflow again."
 )
 UPLOAD_CACHE_SECONDS = 12 * 3600
+UPLOAD_CACHE_MAX_ENTRIES = 500
+UPLOAD_CONCURRENCY = 4
 # Fast, inexpensive and able to read images; the first one still in the catalogue is preselected.
 CHAT_DEFAULTS = ("google/gemini-3.7-flash/chat", "google/gemini-3-flash-preview/chat", "deepseek/v4.1-flash/chat")
 DEFAULT_TASK_TIMEOUT_SECONDS = 3600
+_UPLOAD_FIELD_KINDS = frozenset({"image", "images", "video", "videos", "audio", "audios", "file"})
 
-# sha256 of the bytes, per account -> (spicy:// URI, uploaded at). Uploaded files are kept for a
-# day, so re-running a workflow with a different prompt does not send the same picture again.
-_upload_cache: dict[tuple[str, str], tuple[str, float]] = {}
+# Bounded LRU cache: (account hash, sha256) -> (spicy:// URI, uploaded at). Uploaded files are kept
+# for a day, so re-running a workflow with a different prompt does not send the same picture again.
+_upload_cache: OrderedDict[tuple[str, str], tuple[str, float]] = OrderedDict()
 
 
 def _interrupt_check() -> None:
@@ -97,6 +104,40 @@ def _money(value: Any) -> Decimal | None:
         return None
 
 
+def _cache_get_upload(key: tuple[str, str]) -> str | None:
+    cached = _upload_cache.get(key)
+    if cached is None:
+        return None
+    uri, uploaded_at = cached
+    if time.time() - uploaded_at >= UPLOAD_CACHE_SECONDS:
+        _upload_cache.pop(key, None)
+        return None
+    _upload_cache.move_to_end(key)
+    return uri
+
+
+def _cache_put_upload(key: tuple[str, str], uri: str) -> None:
+    _upload_cache[key] = (uri, time.time())
+    _upload_cache.move_to_end(key)
+    while len(_upload_cache) > UPLOAD_CACHE_MAX_ENTRIES:
+        _upload_cache.popitem(last=False)
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sha256_file(path: str, chunk_size: int = 256 * 1024) -> str:
+    hasher = hashlib.sha256()
+    with open(path, "rb") as handle:
+        while True:
+            chunk = handle.read(chunk_size)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
 async def _upload(
     client: SpicyClient,
     data: bytes,
@@ -105,16 +146,54 @@ async def _upload(
     reused_cache: set[tuple[str, str]] | None = None,
 ) -> str:
     account = hashlib.sha256(client.api_key.encode()).hexdigest()[:16]
-    digest = hashlib.sha256(data).hexdigest()
+    digest = await asyncio.to_thread(_sha256_bytes, data)
     key = (account, digest)
-    cached = _upload_cache.get(key)
-    if cached and time.time() - cached[1] < UPLOAD_CACHE_SECONDS:
+    cached = _cache_get_upload(key)
+    if cached is not None:
         if reused_cache is not None:
             reused_cache.add(key)
-        return cached[0]
+        return cached
     uri = await client.upload(data, content_type)
-    _upload_cache[key] = (uri, time.time())
+    _cache_put_upload(key, uri)
     return uri
+
+
+async def _upload_file(
+    client: SpicyClient,
+    path: str,
+    content_type: str,
+    *,
+    reused_cache: set[tuple[str, str]] | None = None,
+) -> str:
+    account = hashlib.sha256(client.api_key.encode()).hexdigest()[:16]
+    digest = await asyncio.to_thread(_sha256_file, path)
+    key = (account, digest)
+    cached = _cache_get_upload(key)
+    if cached is not None:
+        if reused_cache is not None:
+            reused_cache.add(key)
+        return cached
+    uri = await client.upload_file(path, content_type)
+    _cache_put_upload(key, uri)
+    return uri
+
+
+async def _encode_and_upload(
+    client: SpicyClient,
+    encoder: Callable[[Any], tuple[bytes, str]],
+    item: Any,
+    *,
+    reused_cache: set[tuple[str, str]] | None = None,
+    semaphore: asyncio.Semaphore | None = None,
+) -> str:
+    async def run() -> str:
+        data, content_type = await asyncio.to_thread(encoder, item)
+        return await _upload(client, data, content_type, reused_cache=reused_cache)
+
+    if semaphore is None:
+        return await run()
+    async with semaphore:
+        return await run()
 
 
 def _is_stale_upload_error(error: SpicyApiError) -> bool:
@@ -190,32 +269,61 @@ async def _field_value(
     raw: Any,
     *,
     reused_cache: set[tuple[str, str]] | None = None,
+    upload_semaphore: asyncio.Semaphore | None = None,
 ) -> Any:
+    sem = upload_semaphore or asyncio.Semaphore(UPLOAD_CONCURRENCY)
     if spec.kind == "image":
         pictures = media.split_image_batch(raw)
         if not pictures:
             return OMIT
         if len(pictures) > 1:
             log.info("SpicyAPI: '%s' takes one image; using the first of %d", spec.label, len(pictures))
-        return await _upload(client, *media.encode_image(pictures[0]), reused_cache=reused_cache)
+        return await _encode_and_upload(
+            client, media.encode_image, pictures[0], reused_cache=reused_cache, semaphore=sem
+        )
     if spec.kind == "images":
         pictures = [p for value in _socket_values(raw) for p in media.split_image_batch(value)]
         if not pictures:
             return OMIT
-        return [await _upload(client, *media.encode_image(p), reused_cache=reused_cache) for p in pictures]
+        return list(
+            await asyncio.gather(
+                *(
+                    _encode_and_upload(client, media.encode_image, p, reused_cache=reused_cache, semaphore=sem)
+                    for p in pictures
+                )
+            )
+        )
     if spec.kind == "video":
-        return OMIT if raw is None else await _upload(client, *media.encode_video(raw), reused_cache=reused_cache)
+        if raw is None:
+            return OMIT
+        return await _encode_and_upload(client, media.encode_video, raw, reused_cache=reused_cache, semaphore=sem)
     if spec.kind == "videos":
         clips = _socket_values(raw)
-        return (
-            [await _upload(client, *media.encode_video(c), reused_cache=reused_cache) for c in clips] if clips else OMIT
+        if not clips:
+            return OMIT
+        return list(
+            await asyncio.gather(
+                *(
+                    _encode_and_upload(client, media.encode_video, c, reused_cache=reused_cache, semaphore=sem)
+                    for c in clips
+                )
+            )
         )
     if spec.kind == "audio":
-        return OMIT if raw is None else await _upload(client, *media.encode_audio(raw), reused_cache=reused_cache)
+        if raw is None:
+            return OMIT
+        return await _encode_and_upload(client, media.encode_audio, raw, reused_cache=reused_cache, semaphore=sem)
     if spec.kind == "audios":
         clips = _socket_values(raw)
-        return (
-            [await _upload(client, *media.encode_audio(c), reused_cache=reused_cache) for c in clips] if clips else OMIT
+        if not clips:
+            return OMIT
+        return list(
+            await asyncio.gather(
+                *(
+                    _encode_and_upload(client, media.encode_audio, c, reused_cache=reused_cache, semaphore=sem)
+                    for c in clips
+                )
+            )
         )
     if spec.kind == "loras":
         return list(raw) if raw else OMIT
@@ -225,10 +333,9 @@ async def _field_value(
             return OMIT
         if text.startswith(("http://", "https://", "spicy://")):
             return text
-        path = _input_file(text)
-        with open(path, "rb") as handle:
-            data = handle.read()
-        return await _upload(client, data, _content_type_for_path(path), reused_cache=reused_cache)
+        async with sem:
+            path = await asyncio.to_thread(_input_file, text)
+            return await _upload_file(client, path, _content_type_for_path(path), reused_cache=reused_cache)
     value = widget_to_value(spec, raw)
     if value is not OMIT and spec.kind == "string" and spec.required and not str(value).strip():
         raise ValueError(f"'{spec.label}' is required")
@@ -348,6 +455,41 @@ def _outputs_for(plan: OutputPlan) -> list[io.Output]:
     ]
 
 
+def _download_temp_dir() -> Path | None:
+    try:
+        import folder_paths
+
+        return Path(folder_paths.get_temp_directory()) / "spicyapi-downloads"
+    except Exception:
+        return None
+
+
+def _suffix_for_mime(mime: Any, default: str = "") -> str:
+    text = str(mime or "").split(";", 1)[0].strip().lower()
+    overrides = {
+        "video/mp4": ".mp4",
+        "video/webm": ".webm",
+        "video/quicktime": ".mov",
+        "audio/mpeg": ".mp3",
+        "audio/wav": ".wav",
+    }
+    if text in overrides:
+        return overrides[text]
+    guessed = mimetypes.guess_extension(text) if text else None
+    return guessed or default
+
+
+def _cleanup_video_file(path: Path | str | None) -> None:
+    if path is None:
+        return
+    cleanup = getattr(media, "cleanup_temp_file", None)
+    if callable(cleanup):
+        cleanup(path)
+    else:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+
+
 async def _download_all(
     client: SpicyClient, assets: list[dict[str, Any]], prefix: str, limit: int | None = None
 ) -> list[bytes]:
@@ -364,30 +506,50 @@ async def _collect_outputs(client: SpicyClient, plan: OutputPlan, task: dict[str
     assets = output_assets(task)
     if plan.primary == "image":
         blobs = await _download_all(client, assets, "image/")
-        images, alpha = media.decode_images(blobs)
+        images, alpha = await asyncio.to_thread(media.decode_images, blobs)
         return [images, alpha, task_id] if plan.alpha else [images, task_id]
     if plan.primary == "video":
-        videos = await _download_all(client, assets, "video/", limit=1)
-        if not videos:
+        video_asset = next((a for a in assets if str(a.get("mime") or "").startswith("video/") and a.get("url")), None)
+        if video_asset is None:
             raise ValueError(f"task {task_id} finished without a video")
-        result: list[Any] = [media.decode_video(videos[0])]
-        if plan.last_frame:
-            frames = await _download_all(client, assets, "image/", limit=1)
-            result.append(
-                media.decode_images(frames)[0]
-                if frames
-                else ExecutionBlocker("Turn on return_last_frame on the SpicyAPI node to get the last frame.")
-            )
-        return [*result, task_id]
+        stream_to_disk = callable(getattr(client, "download_to_file", None)) and callable(
+            getattr(media, "decode_video_file", None)
+        )
+        video_path: Path | None = None
+        try:
+            if stream_to_disk:
+                video_path = await client.download_to_file(
+                    str(video_asset["url"]),
+                    directory=_download_temp_dir(),
+                    suffix=_suffix_for_mime(video_asset.get("mime"), ".mp4"),
+                )
+                video_out = await asyncio.to_thread(media.decode_video_file, video_path)
+            else:
+                video_blob = await client.download(str(video_asset["url"]))
+                video_out = await asyncio.to_thread(media.decode_video, video_blob)
+            result: list[Any] = [video_out]
+            if plan.last_frame:
+                frames = await _download_all(client, assets, "image/", limit=1)
+                result.append(
+                    (await asyncio.to_thread(media.decode_images, frames))[0]
+                    if frames
+                    else ExecutionBlocker("Turn on return_last_frame on the SpicyAPI node to get the last frame.")
+                )
+            return [*result, task_id]
+        except BaseException:
+            _cleanup_video_file(video_path)
+            raise
     if plan.primary == "audio":
-        clips = [media.decode_audio(blob) for blob in await _download_all(client, assets, "audio/")]
+        blobs = await _download_all(client, assets, "audio/")
+        clips = list(await asyncio.gather(*(asyncio.to_thread(media.decode_audio, blob) for blob in blobs)))
         if not clips:
             raise ValueError(f"task {task_id} finished without audio")
-        return [_audio_batch(clips), task_id]
+        batch = await asyncio.to_thread(_audio_batch, clips)
+        return [batch, task_id]
     if plan.primary == "text":
         return [_task_text(task), task_id]
     blobs = await _download_all(client, assets, "image/")
-    previews = media.decode_images(blobs)[0] if blobs else media.empty_image()
+    previews = (await asyncio.to_thread(media.decode_images, blobs))[0] if blobs else media.empty_image()
     return [previews, _task_text(task), task_id]
 
 
@@ -454,12 +616,35 @@ async def run_model(
         _show(node_id, "Preparing inputs...")
 
         async def build_payload(reused: set[tuple[str, str]]) -> dict[str, Any]:
-            built: dict[str, Any] = {}
+            # Validate cheap scalar/JSON fields before issuing any media uploads.
+            resolved: dict[str, Any] = {}
+            upload_specs: list[FieldSpec] = []
             for spec in specs:
-                value = await _field_value(client, spec, values.get(spec.name), reused_cache=reused)
-                if value is not OMIT:
-                    built[spec.name] = value
-            return built
+                if spec.kind in _UPLOAD_FIELD_KINDS:
+                    upload_specs.append(spec)
+                else:
+                    value = await _field_value(client, spec, values.get(spec.name), reused_cache=reused)
+                    if value is not OMIT:
+                        resolved[spec.name] = value
+            if upload_specs:
+                sem = asyncio.Semaphore(UPLOAD_CONCURRENCY)
+                uploaded = await asyncio.gather(
+                    *(
+                        _field_value(
+                            client,
+                            spec,
+                            values.get(spec.name),
+                            reused_cache=reused,
+                            upload_semaphore=sem,
+                        )
+                        for spec in upload_specs
+                    )
+                )
+                for idx, spec in enumerate(upload_specs):
+                    value = uploaded[idx]
+                    if value is not OMIT:
+                        resolved[spec.name] = value
+            return {spec.name: resolved[spec.name] for spec in specs if spec.name in resolved}
 
         reused_cache: set[tuple[str, str]] = set()
         payload = await build_payload(reused_cache)
@@ -652,9 +837,11 @@ async def run_workflow_preset(
                         log.info(
                             "SpicyAPI: workflow '%s' takes one image; using the first of %d", preset, len(pictures)
                         )
-                    resolved_media_url = await _upload(client, *media.encode_image(pictures[0]), reused_cache=reused)
+                    resolved_media_url = await _encode_and_upload(
+                        client, media.encode_image, pictures[0], reused_cache=reused
+                    )
             elif expected_media == "video" and video is not None:
-                resolved_media_url = await _upload(client, *media.encode_video(video), reused_cache=reused)
+                resolved_media_url = await _encode_and_upload(client, media.encode_video, video, reused_cache=reused)
 
             return build_workflow_input(
                 preset,
@@ -709,21 +896,54 @@ async def run_workflow_preset(
 
         _show(node_id, "Downloading workflow result...")
         assets = output_assets(final)
-        video_blobs = await _download_all(client, assets, "video/", limit=1)
-        image_blobs = await _download_all(client, assets, "image/")
+        video_asset = next((a for a in assets if str(a.get("mime") or "").startswith("video/") and a.get("url")), None)
+        image_assets = [a for a in assets if str(a.get("mime") or "").startswith("image/") and a.get("url")]
 
-        if video_blobs:
-            video_out: Any = media.decode_video(video_blobs[0])
-            images_out: Any = (
-                media.decode_images(image_blobs)[0]
-                if image_blobs
-                else ExecutionBlocker("This workflow preset returned a video; connect the video output.")
-            )
-        elif image_blobs:
-            images_out = media.decode_images(image_blobs)[0]
-            video_out = ExecutionBlocker("This workflow preset returned an image; connect the images output.")
-        else:
-            raise ValueError(f"workflow {workflow_id} finished without downloadable image or video output")
+        video_path: Path | None = None
+        try:
+            if video_asset is not None:
+                stream_to_disk = callable(getattr(client, "download_to_file", None)) and callable(
+                    getattr(media, "decode_video_file", None)
+                )
+                if stream_to_disk:
+                    video_coro = client.download_to_file(
+                        str(video_asset["url"]),
+                        directory=_download_temp_dir(),
+                        suffix=_suffix_for_mime(video_asset.get("mime"), ".mp4"),
+                    )
+                    if image_assets:
+                        video_path, image_blobs = await asyncio.gather(
+                            video_coro,
+                            _download_all(client, image_assets, "image/"),
+                        )
+                    else:
+                        video_path = await video_coro
+                        image_blobs = []
+                    video_out: Any = await asyncio.to_thread(media.decode_video_file, video_path)
+                else:
+                    if image_assets:
+                        video_blob, image_blobs = await asyncio.gather(
+                            client.download(str(video_asset["url"])),
+                            _download_all(client, image_assets, "image/"),
+                        )
+                    else:
+                        video_blob = await client.download(str(video_asset["url"]))
+                        image_blobs = []
+                    video_out = await asyncio.to_thread(media.decode_video, video_blob)
+                images_out: Any = (
+                    (await asyncio.to_thread(media.decode_images, image_blobs))[0]
+                    if image_blobs
+                    else ExecutionBlocker("This workflow preset returned a video; connect the video output.")
+                )
+            elif image_assets:
+                image_blobs = await _download_all(client, image_assets, "image/")
+                images_out = (await asyncio.to_thread(media.decode_images, image_blobs))[0]
+                video_out = ExecutionBlocker("This workflow preset returned an image; connect the images output.")
+            else:
+                raise ValueError(f"workflow {workflow_id} finished without downloadable image or video output")
+        except BaseException:
+            _cleanup_video_file(video_path)
+            raise
 
         deliverable_url = first_asset_url(final)
         summary_json = json.dumps(final, ensure_ascii=False, indent=2)
@@ -1036,9 +1256,22 @@ def make_chat_node(chat_models: list[dict[str, Any]]) -> type[io.ComfyNode] | No
 
                 async def build_body(reused: set[tuple[str, str]]) -> dict[str, Any]:
                     content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
-                    for picture in pictures:
-                        uri = await _upload(client, *media.encode_image(picture), reused_cache=reused)
-                        content.append({"type": "image_url", "image_url": {"url": uri}})
+                    if pictures:
+                        sem = asyncio.Semaphore(UPLOAD_CONCURRENCY)
+                        uris = await asyncio.gather(
+                            *(
+                                _encode_and_upload(
+                                    client,
+                                    media.encode_image,
+                                    picture,
+                                    reused_cache=reused,
+                                    semaphore=sem,
+                                )
+                                for picture in pictures
+                            )
+                        )
+                        for uri in uris:
+                            content.append({"type": "image_url", "image_url": {"url": uri}})
                     messages: list[dict[str, Any]] = []
                     if system.strip():
                         messages.append({"role": "system", "content": system})

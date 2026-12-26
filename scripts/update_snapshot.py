@@ -19,13 +19,17 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from spicyapi_nodes import catalog  # noqa: E402
+from spicyapi_nodes.client import close_shared_session  # noqa: E402
 
 
 async def main() -> None:
     api_key = os.environ.get("SPICY_API_KEY", "").strip()
     if not api_key:
         raise SystemExit("set SPICY_API_KEY")
-    items = await catalog.fetch_live(api_key)
+    try:
+        items = await catalog.fetch_live(api_key)
+    finally:
+        await close_shared_session()
     if not items:
         raise SystemExit("the API returned no models; refusing to write an empty snapshot")
     target = ROOT / "data" / "catalog-snapshot.json"

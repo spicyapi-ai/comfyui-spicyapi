@@ -7,8 +7,12 @@ width]; AUDIO is {"waveform": [1, channels, samples], "sample_rate": int}; VIDEO
 
 from __future__ import annotations
 
+import atexit
+import contextlib
 import io
+import os
 import wave
+import weakref
 from typing import Any
 
 import numpy as np
@@ -17,6 +21,32 @@ from PIL import Image
 
 MAX_IMAGE_UPLOAD_BYTES = 10 * 1024 * 1024
 MAX_MEDIA_UPLOAD_BYTES = 90 * 1024 * 1024
+
+# Tracks temporary video files backing live VideoFromFile objects so they are cleaned up when the
+# video output is garbage-collected or when the process exits.
+_TEMP_VIDEO_PATHS: set[str] = set()
+
+
+def cleanup_temp_file(path: str | os.PathLike[str]) -> None:
+    """Remove a temporary media file quietly and forget it from the exit cleanup set."""
+    file_path = os.fspath(path)
+    _TEMP_VIDEO_PATHS.discard(file_path)
+    with contextlib.suppress(OSError):
+        os.unlink(file_path)
+
+
+def _cleanup_all_temp_videos() -> None:
+    for path in list(_TEMP_VIDEO_PATHS):
+        cleanup_temp_file(path)
+
+
+atexit.register(_cleanup_all_temp_videos)
+
+
+def _track_temp_video(video: Any, file_path: str) -> None:
+    _TEMP_VIDEO_PATHS.add(file_path)
+    with contextlib.suppress(TypeError):
+        weakref.finalize(video, cleanup_temp_file, file_path)
 
 
 def split_image_batch(images: torch.Tensor | None) -> list[torch.Tensor]:
@@ -135,6 +165,16 @@ def decode_video(blob: bytes) -> Any:
     from comfy_api.latest import InputImpl
 
     return InputImpl.VideoFromFile(io.BytesIO(blob))
+
+
+def decode_video_file(path: str | os.PathLike[str]) -> Any:
+    """Wrap an on-disk temporary video file in ComfyUI's VideoFromFile with lifetime cleanup."""
+    from comfy_api.latest import InputImpl
+
+    file_path = os.fspath(path)
+    video = InputImpl.VideoFromFile(file_path)
+    _track_temp_video(video, file_path)
+    return video
 
 
 def empty_image() -> torch.Tensor:

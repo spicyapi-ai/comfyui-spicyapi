@@ -2,16 +2,19 @@
 
 ComfyUI defines node types once, at startup, so the catalogue is resolved then, in this order:
 
-1. live from the API, when a key is configured (and the result is cached on disk);
-2. the cache from the last successful live fetch;
-3. the snapshot shipped with this package, so the nodes exist before a key is set.
+1. a fresh on-disk cache within the TTL window (default one hour), avoiding redundant startup calls;
+2. live from the API, when a key is configured (fetching the authenticated and public lists in
+   parallel, then caching the result on disk);
+3. a stale on-disk cache from the last successful live fetch;
+4. the snapshot shipped with this package, so the nodes exist before a key is set.
 
-A model added to SpicyAPI therefore shows up after the next ComfyUI restart, with no update to
-this package.
+A model added to SpicyAPI shows up on restart once the cache TTL elapses (or immediately after
+re-saving the API key in Settings), with no update to this package.
 """
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import logging
@@ -26,6 +29,8 @@ from . import config
 log = logging.getLogger("spicyapi")
 
 SNAPSHOT_PATH = Path(__file__).resolve().parent.parent / "data" / "catalog-snapshot.json"
+DEFAULT_CACHE_TTL_SECONDS = 3600
+ENV_CATALOG_TTL = "SPICYAPI_CATALOG_TTL"
 
 # Only what the nodes use; the full catalogue entry carries much more.
 KEPT_FIELDS = (
@@ -67,6 +72,38 @@ def _cache_path() -> Path:
     return config.config_dir() / "catalog-cache.json"
 
 
+def cache_ttl_seconds() -> float:
+    """Return the catalogue cache TTL in seconds (0 disables TTL reuse)."""
+    raw = os.environ.get(ENV_CATALOG_TTL, "").strip()
+    if not raw:
+        return float(DEFAULT_CACHE_TTL_SECONDS)
+    try:
+        value = float(raw)
+    except ValueError:
+        return float(DEFAULT_CACHE_TTL_SECONDS)
+    return max(0.0, value)
+
+
+def _is_cache_fresh(
+    cached: dict[str, Any] | None,
+    *,
+    now: float | None = None,
+    ttl_seconds: float | None = None,
+) -> bool:
+    if not cached or not cached.get("items"):
+        return False
+    ttl = cache_ttl_seconds() if ttl_seconds is None else max(0.0, float(ttl_seconds))
+    if ttl <= 0:
+        return False
+    fetched_at = cached.get("fetchedAt")
+    if isinstance(fetched_at, bool) or not isinstance(fetched_at, (int, float)):
+        return False
+    current = time.time() if now is None else now
+    age = current - float(fetched_at)
+    # Reject timestamps far in the future so a corrupt clock cannot freeze the cache forever.
+    return -60.0 <= age < ttl
+
+
 def _read_json(path: Path) -> dict[str, Any] | None:
     try:
         with open(path, encoding="utf-8") as handle:
@@ -104,37 +141,55 @@ def cached_public_fields() -> dict[str, dict[str, Any]]:
 
 
 async def fetch_live(api_key: str) -> list[dict[str, Any]]:
-    """Fetch the authenticated catalogue (with schemas) plus the public one-line summaries."""
+    """Fetch the authenticated catalogue (with schemas) and public one-line summaries in parallel."""
     from .client import SpicyClient
 
     async with SpicyClient(api_key, config.get_base_url()) as client:
-        items = await client.list_models()
-        public = cached_public_fields()
-        try:
-            for entry in await client.public_catalog():
-                if entry.get("model"):
-                    fields = {k: entry[k] for k in ("summary", "familyPageSlug") if entry.get(k)}
-                    public.setdefault(entry["model"], {}).update(fields)
-        except Exception as error:  # summaries and links are decoration; never fail the load on them
-            log.info("SpicyAPI: model summaries unavailable (%s)", error)
-    return slim(items, public)
+        items_result, public_result = await asyncio.gather(
+            client.list_models(),
+            client.public_catalog(),
+            return_exceptions=True,
+        )
+    if isinstance(items_result, BaseException):
+        raise items_result
+    public = cached_public_fields()
+    if isinstance(public_result, BaseException):
+        if not isinstance(public_result, Exception):
+            raise public_result
+        # Summaries and links are decoration; never fail the load on them.
+        log.info("SpicyAPI: model summaries unavailable (%s)", public_result)
+    else:
+        for entry in public_result:
+            if entry.get("model"):
+                fields = {k: entry[k] for k in ("summary", "familyPageSlug") if entry.get(k)}
+                public.setdefault(entry["model"], {}).update(fields)
+    return slim(items_result, public)
 
 
-async def load(*, allow_live: bool = True) -> tuple[list[dict[str, Any]], str, int | None]:
+async def load(
+    *,
+    allow_live: bool = True,
+    force_refresh: bool = False,
+) -> tuple[list[dict[str, Any]], str, int | None]:
     """Return (items, source, fetchedAt). Source is live, cache, snapshot or empty."""
+    cached = _read_json(_cache_path())
+    if not force_refresh and _is_cache_fresh(cached):
+        return cached["items"], "cache", cached.get("fetchedAt")
+
     api_key, _ = config.get_api_key()
     if api_key and allow_live:
         try:
             items = await fetch_live(api_key)
             if items:
+                fetched_at = int(time.time())
                 try:
                     write_cache(items)
                 except OSError as error:
                     log.warning("SpicyAPI: could not write the catalogue cache: %s", error)
-                return items, "live", int(time.time())
+                return items, "live", fetched_at
         except Exception as error:
             log.warning("SpicyAPI: could not load the live model list, using a saved copy (%s)", error)
-    cached = _read_json(_cache_path())
+
     if cached and cached["items"]:
         return cached["items"], "cache", cached.get("fetchedAt")
     snapshot = _read_json(SNAPSHOT_PATH)

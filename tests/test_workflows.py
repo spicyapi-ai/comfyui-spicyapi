@@ -26,7 +26,7 @@ except ImportError:  # pragma: no cover
     web = None
 
 if web is not None:
-    from spicyapi_nodes.client import SpicyApiError, SpicyClient, SpicyWorkflowFailed
+    from spicyapi_nodes.client import SpicyClient, SpicyWorkflowFailed, close_shared_session
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -181,6 +181,7 @@ class WorkflowClientTest(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         await self.client.close()
+        await close_shared_session()
         await self.server.close()
 
     def count(self, name):
@@ -264,7 +265,14 @@ class WorkflowClientTest(unittest.IsolatedAsyncioTestCase):
     async def download_url(self, request):
         body = await request.json()
         self.download_url_bodies.append(body)
-        return envelope({"url": "https://files.test/signed.mp4?download=1"})
+        return envelope(
+            {
+                "key": body.get("key") or "out_0",
+                "url": "https://files.test/signed.mp4?download=1",
+                "filename": "out.mp4",
+                "expiresAt": "2099-01-01T00:00:00Z",
+            }
+        )
 
     async def test_list_and_run_workflow_retry_keeps_key(self):
         presets = await self.client.list_workflows()
@@ -300,9 +308,12 @@ class WorkflowClientTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("workflow wfr_fail", str(err))
 
     async def test_download_url_supports_download_flag(self):
-        res = await self.client.download_url("https://files.test/out.mp4", download=True)
+        res = await self.client.download_url("tsk_wf_1", key="video_0", download=True)
         self.assertEqual(res["url"], "https://files.test/signed.mp4?download=1")
-        self.assertEqual(self.download_url_bodies, [{"url": "https://files.test/out.mp4", "download": True}])
+        self.assertEqual(
+            self.download_url_bodies,
+            [{"taskId": "tsk_wf_1", "key": "video_0", "download": True}],
+        )
 
 
 class ExampleWorkflowTemplatesTest(unittest.TestCase):
@@ -407,6 +418,8 @@ class WorkflowNodeStubTest(unittest.IsolatedAsyncioTestCase):
         comfy_exec_graph.ExecutionBlocker = _ExecutionBlocker
         media_stub = types.ModuleType("spicyapi_nodes.media")
         media_stub.decode_video = lambda blob: {"decoded_video": blob}
+        media_stub.decode_video_file = lambda path: {"decoded_video_file": str(path)}
+        media_stub.cleanup_temp_file = lambda path: None
         media_stub.decode_images = lambda blobs: ({"decoded_images": blobs}, None)
         media_stub.split_image_batch = lambda img: [img] if img is not None else []
         media_stub.encode_image = lambda img: (b"img-bytes", "image/png")
@@ -432,7 +445,10 @@ class WorkflowNodeStubTest(unittest.IsolatedAsyncioTestCase):
             schema = nodes_mod.SpicyAPIWorkflowRun.define_schema()
             self.assertEqual(schema.node_id, "SpicyAPIWorkflowRun")
             self.assertEqual(schema.category, "SpicyAPI/Workflows")
-            self.assertEqual([o.name for o in schema.outputs], ["video", "images", "media_url", "workflow_id", "result_json"])
+            self.assertEqual(
+                [o.name for o in schema.outputs],
+                ["video", "images", "media_url", "workflow_id", "result_json"],
+            )
 
             built, _ = nodes_mod.build_all([])
             self.assertIn(nodes_mod.SpicyAPIWorkflowRun, built)
@@ -448,7 +464,7 @@ class WorkflowNodeStubTest(unittest.IsolatedAsyncioTestCase):
                 "totalCost": "0.12",
                 "output": {"assets": [{"mime": "video/mp4", "url": "https://files.test/v.mp4"}]},
             }
-            fake_client.download.return_value = b"mp4-data"
+            fake_client.download_to_file.return_value = Path("/tmp/spicyapi-wf-test.mp4")
 
             with (
                 mock.patch.object(nodes_mod.config, "get_api_key", return_value=("sk-test", "env")),
@@ -464,7 +480,8 @@ class WorkflowNodeStubTest(unittest.IsolatedAsyncioTestCase):
                 )
 
             video_out, images_out, media_url_out, workflow_id_out, result_json_out = out.values
-            self.assertEqual(video_out, {"decoded_video": b"mp4-data"})
+            self.assertEqual(video_out, {"decoded_video_file": "/tmp/spicyapi-wf-test.mp4"})
+            fake_client.download_to_file.assert_awaited_once()
             self.assertEqual(type(images_out).__name__, "_ExecutionBlocker")
             self.assertEqual(media_url_out, "https://files.test/v.mp4")
             self.assertEqual(workflow_id_out, "wfr_99")

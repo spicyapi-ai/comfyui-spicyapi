@@ -10,10 +10,20 @@ is one that cannot break somebody's environment.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import email.utils
 import json
+import math
+import os
 import random
+import tempfile
+import threading
+import time
 import urllib.parse
-from collections.abc import Awaitable, Callable, Mapping
+import weakref
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from datetime import timezone
+from pathlib import Path
 from typing import Any
 
 import aiohttp
@@ -26,6 +36,10 @@ UPLOAD_TIMEOUT_SECONDS = 600.0
 DOWNLOAD_TIMEOUT_SECONDS = 900.0
 MAX_JSON_BYTES = 32 * 1024 * 1024
 MAX_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024
+UPLOAD_CHUNK_BYTES = 256 * 1024
+DOWNLOAD_CHUNK_BYTES = 256 * 1024
+SHARED_CONNECTOR_LIMIT = 32
+SHARED_KEEPALIVE_TIMEOUT = 60.0
 
 RETRYABLE_HTTP = frozenset({408, 429, 500, 502, 503, 504})
 RETRYABLE_CODES = frozenset({429, 500, 50301})
@@ -55,6 +69,62 @@ RECOVERY_BY_CODE: Mapping[int, str] = {
 }
 
 InterruptCheck = Callable[[], None]
+
+# Shared aiohttp sessions keyed by event loop identity so nodes, routes and catalogue calls reuse
+# one keep-alive TCP pool per running loop while cleanly dropping sessions from closed loops.
+_SHARED_SESSIONS_LOCK = threading.Lock()
+_SHARED_SESSIONS: dict[int, tuple[weakref.ref[asyncio.AbstractEventLoop], aiohttp.ClientSession]] = {}
+
+
+def _new_session() -> aiohttp.ClientSession:
+    # trust_env makes HTTPS_PROXY and friends work, which is how most people behind a corporate or
+    # regional proxy reach the API at all.
+    connector = aiohttp.TCPConnector(limit=SHARED_CONNECTOR_LIMIT, keepalive_timeout=SHARED_KEEPALIVE_TIMEOUT)
+    return aiohttp.ClientSession(connector=connector, trust_env=True, headers={"User-Agent": USER_AGENT})
+
+
+def _prune_shared_sessions_locked() -> None:
+    stale_keys: list[int] = []
+    for loop_id, (loop_ref, session) in _SHARED_SESSIONS.items():
+        loop = loop_ref()
+        if loop is None or loop.is_closed() or session.closed:
+            stale_keys.append(loop_id)
+    for loop_id in stale_keys:
+        _SHARED_SESSIONS.pop(loop_id, None)
+
+
+def get_shared_session() -> aiohttp.ClientSession:
+    """Return the pooled aiohttp session for the current running event loop."""
+    loop = asyncio.get_running_loop()
+    loop_id = id(loop)
+    with _SHARED_SESSIONS_LOCK:
+        _prune_shared_sessions_locked()
+        entry = _SHARED_SESSIONS.get(loop_id)
+        if entry is not None:
+            loop_ref, session = entry
+            if loop_ref() is loop and not loop.is_closed() and not session.closed:
+                return session
+        session = _new_session()
+        _SHARED_SESSIONS[loop_id] = (weakref.ref(loop), session)
+        return session
+
+
+async def close_shared_session(loop: asyncio.AbstractEventLoop | None = None) -> None:
+    """Close and detach the shared session for the given (or current running) event loop."""
+    if loop is None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+    loop_id = id(loop)
+    session: aiohttp.ClientSession | None = None
+    with _SHARED_SESSIONS_LOCK:
+        _prune_shared_sessions_locked()
+        entry = _SHARED_SESSIONS.pop(loop_id, None)
+        if entry is not None and entry[0]() is loop:
+            session = entry[1]
+    if session is not None and not session.closed:
+        await session.close()
 
 
 class SpicyApiError(RuntimeError):
@@ -121,28 +191,293 @@ class SpicyWorkflowFailed(RuntimeError):
 
 
 def _parse_retry_after(value: str | None) -> float | None:
+    """Parse a Retry-After header given either as delay-seconds or an HTTP-date."""
     if not value:
         return None
-    try:
-        return max(0.0, float(value))
-    except ValueError:
+    text = value.strip()
+    if not text:
         return None
+    try:
+        seconds = float(text)
+    except ValueError:
+        pass
+    else:
+        if math.isnan(seconds) or math.isinf(seconds):
+            return None
+        return max(0.0, seconds)
+    try:
+        target = email.utils.parsedate_to_datetime(text)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if target is None:
+        return None
+    if target.tzinfo is None:
+        target = target.replace(tzinfo=timezone.utc)
+    return max(0.0, target.timestamp() - time.time())
+
+
+def _retry_after_with_jitter(retry_after: float) -> float:
+    return max(0.0, retry_after) * (1.0 + random.uniform(0.0, 0.2))
 
 
 def _retry_delay(attempt: int, retry_after: float | None) -> float:
     exponential = min(0.5 * (2**attempt), 8.0) * (0.8 + random.random() * 0.4)
-    return max(exponential, retry_after or 0.0)
+    if retry_after is not None:
+        return max(exponential, _retry_after_with_jitter(retry_after))
+    return exponential
+
+
+def _poll_delay(interval: float, retry_after: float | None = None) -> float:
+    if retry_after is not None:
+        return max(interval, _retry_after_with_jitter(retry_after))
+    return interval * random.uniform(0.8, 1.2)
+
+
+def _extract_error_code(parsed: Mapping[str, Any]) -> int | None:
+    """Extract a numeric SpicyAPI error code from either an envelope or an OpenAI error object."""
+    candidates: list[Any] = [parsed.get("code")]
+    error = parsed.get("error")
+    if isinstance(error, Mapping):
+        candidates.append(error.get("code"))
+    for raw in candidates:
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            return raw
+        if isinstance(raw, str) and raw.isdigit():
+            return int(raw)
+    return None
+
+
+def _chat_error_from_body(
+    parsed: Mapping[str, Any],
+    *,
+    status: int,
+    fallback_request_id: str = "",
+    retry_after: float | None = None,
+) -> SpicyApiError:
+    error = parsed.get("error") if isinstance(parsed, Mapping) else None
+    code = _extract_error_code(parsed)
+    message = None
+    if isinstance(error, Mapping):
+        raw_message = error.get("message")
+        if isinstance(raw_message, str) and raw_message:
+            message = raw_message
+    if not message:
+        raw_msg = parsed.get("msg") if isinstance(parsed, Mapping) else None
+        if isinstance(raw_msg, str) and raw_msg:
+            message = raw_msg
+    request_id = str((parsed.get("request_id") if isinstance(parsed, Mapping) else None) or fallback_request_id or "")
+    return SpicyApiError(
+        message or f"chat request failed with HTTP {status}",
+        status=status,
+        code=code,
+        request_id=request_id,
+        retry_after=retry_after,
+    )
 
 
 async def _read_capped(response: aiohttp.ClientResponse, limit: int) -> bytes:
+    if response.content_length is not None and response.content_length > limit:
+        raise SpicyApiError(f"response body exceeded the local limit of {limit} bytes")
     chunks: list[bytes] = []
     total = 0
-    async for chunk in response.content.iter_chunked(256 * 1024):
+    async for chunk in response.content.iter_chunked(DOWNLOAD_CHUNK_BYTES):
         total += len(chunk)
         if total > limit:
             raise SpicyApiError(f"response body exceeded the local limit of {limit} bytes")
         chunks.append(chunk)
     return b"".join(chunks)
+
+
+def _sse_data_is_complete(lines: list[str]) -> bool:
+    if not lines:
+        return False
+    joined = "\n".join(lines).strip()
+    if joined == "[DONE]":
+        return True
+    try:
+        json.loads(joined)
+        return True
+    except ValueError:
+        return False
+
+
+async def _read_chat_sse(
+    response: aiohttp.ClientResponse,
+    *,
+    interrupt_check: InterruptCheck | None,
+    fallback_request_id: str = "",
+) -> dict[str, Any]:
+    """Consume an OpenAI-compatible SSE stream into a chat.completion response dict."""
+    completion_id = ""
+    model = ""
+    created: int | None = None
+    system_fingerprint: str | None = None
+    usage: dict[str, Any] | None = None
+    choices_state: dict[int, dict[str, Any]] = {}
+    seen_chunk = False
+    done = False
+
+    def handle_event(data_lines: list[str]) -> bool:
+        nonlocal completion_id, model, created, system_fingerprint, usage, seen_chunk, done
+        payload = "\n".join(data_lines).strip()
+        if not payload:
+            return False
+        if payload == "[DONE]":
+            done = True
+            return True
+        try:
+            chunk = json.loads(payload)
+        except ValueError as error:
+            raise SpicyApiError(f"chat stream sent malformed JSON event: {error}", status=response.status) from error
+        if not isinstance(chunk, dict):
+            return False
+
+        # Mid-stream error object (or non-200 envelope embedded in SSE).
+        if isinstance(chunk.get("error"), Mapping) or (
+            isinstance(chunk.get("code"), int) and chunk["code"] != 200 and "choices" not in chunk
+        ):
+            err_obj = chunk.get("error")
+            err_status = (
+                err_obj.get("status")
+                if isinstance(err_obj, Mapping) and isinstance(err_obj.get("status"), int)
+                else response.status
+            )
+            raise _chat_error_from_body(chunk, status=err_status, fallback_request_id=fallback_request_id)
+
+        seen_chunk = True
+        if isinstance(chunk.get("id"), str) and chunk["id"]:
+            completion_id = chunk["id"]
+        if isinstance(chunk.get("model"), str) and chunk["model"]:
+            model = chunk["model"]
+        if isinstance(chunk.get("created"), int) and not isinstance(chunk.get("created"), bool):
+            created = chunk["created"]
+        if isinstance(chunk.get("system_fingerprint"), str) and chunk["system_fingerprint"]:
+            system_fingerprint = chunk["system_fingerprint"]
+        if isinstance(chunk.get("usage"), Mapping) and chunk["usage"]:
+            usage = dict(chunk["usage"])
+
+        for raw_choice in chunk.get("choices") or []:
+            if not isinstance(raw_choice, Mapping):
+                continue
+            raw_index = raw_choice.get("index", 0)
+            idx = raw_index if isinstance(raw_index, int) and not isinstance(raw_index, bool) else 0
+            state = choices_state.setdefault(
+                idx,
+                {"role": "assistant", "content_parts": [], "reasoning_parts": [], "finish_reason": None},
+            )
+            delta = raw_choice.get("delta")
+            if not isinstance(delta, Mapping):
+                delta = raw_choice.get("message")
+            if isinstance(delta, Mapping):
+                if isinstance(delta.get("role"), str) and delta["role"]:
+                    state["role"] = delta["role"]
+                content = delta.get("content")
+                if isinstance(content, str):
+                    state["content_parts"].append(content)
+                elif isinstance(content, list):
+                    for part in content:
+                        if isinstance(part, Mapping) and isinstance(part.get("text"), str):
+                            state["content_parts"].append(part["text"])
+                reasoning = delta.get("reasoning_content")
+                if isinstance(reasoning, str):
+                    state["reasoning_parts"].append(reasoning)
+            if raw_choice.get("finish_reason") is not None:
+                state["finish_reason"] = raw_choice["finish_reason"]
+        return False
+
+    buffer = bytearray()
+    data_lines: list[str] = []
+    total_bytes = 0
+
+    def process_line(raw_line: bytes) -> bool:
+        line = raw_line.rstrip(b"\r\n").decode("utf-8", errors="replace")
+        if not line:
+            if data_lines:
+                finished = handle_event(data_lines)
+                data_lines.clear()
+                return finished
+            return False
+        if line.startswith(":"):
+            # SSE keep-alive or comment line.
+            return False
+        if line.startswith("data:"):
+            value = line[5:]
+            if value.startswith(" "):
+                value = value[1:]
+            # Handle proxies that strip blank event delimiters between JSON data lines.
+            if data_lines and _sse_data_is_complete(data_lines):
+                finished = handle_event(data_lines)
+                data_lines.clear()
+                if finished:
+                    return True
+            data_lines.append(value)
+        return False
+
+    async for raw_chunk in response.content.iter_any():
+        if interrupt_check is not None:
+            interrupt_check()
+        total_bytes += len(raw_chunk)
+        if total_bytes > MAX_JSON_BYTES:
+            raise SpicyApiError(f"chat stream exceeded the local limit of {MAX_JSON_BYTES} bytes")
+        buffer.extend(raw_chunk)
+        while True:
+            newline = buffer.find(b"\n")
+            if newline == -1:
+                break
+            raw_line = bytes(buffer[: newline + 1])
+            del buffer[: newline + 1]
+            if process_line(raw_line):
+                break
+        if done:
+            break
+
+    if done and not response.content.at_eof():
+        # Consume the trailing chunked EOF terminator when immediately available so aiohttp can
+        # return the socket to the keep-alive pool instead of closing it.
+        with contextlib.suppress(aiohttp.ClientError, asyncio.TimeoutError):
+            await asyncio.wait_for(response.content.read(1024), timeout=0.5)
+
+    if not done and buffer:
+        process_line(bytes(buffer))
+        buffer.clear()
+    if not done and data_lines:
+        handle_event(data_lines)
+        data_lines.clear()
+
+    if not seen_chunk and not done:
+        raise SpicyApiError("chat stream ended without any completion chunks", status=response.status)
+
+    choices_out: list[dict[str, Any]] = []
+    for idx in sorted(choices_state):
+        state = choices_state[idx]
+        message: dict[str, Any] = {
+            "role": state["role"],
+            "content": "".join(state["content_parts"]),
+        }
+        if state["reasoning_parts"]:
+            message["reasoning_content"] = "".join(state["reasoning_parts"])
+        choices_out.append(
+            {
+                "index": idx,
+                "message": message,
+                "finish_reason": state["finish_reason"],
+            }
+        )
+
+    result: dict[str, Any] = {
+        "id": completion_id,
+        "object": "chat.completion",
+        "choices": choices_out,
+    }
+    if model:
+        result["model"] = model
+    if created is not None:
+        result["created"] = created
+    if system_fingerprint is not None:
+        result["system_fingerprint"] = system_fingerprint
+    if usage is not None:
+        result["usage"] = usage
+    return result
 
 
 async def interruptible_sleep(seconds: float, check: InterruptCheck | None) -> None:
@@ -165,11 +500,15 @@ class SpicyClient:
         base_url: str,
         *,
         interrupt_check: InterruptCheck | None = None,
+        session: aiohttp.ClientSession | None = None,
+        shared_session: bool = True,
     ) -> None:
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
         self.interrupt_check = interrupt_check
-        self._session: aiohttp.ClientSession | None = None
+        self._custom_session = session
+        self._use_shared_session = session is None and shared_session
+        self._owned_session: aiohttp.ClientSession | None = None
 
     async def __aenter__(self) -> SpicyClient:
         return self
@@ -178,16 +517,19 @@ class SpicyClient:
         await self.close()
 
     async def close(self) -> None:
-        if self._session is not None and not self._session.closed:
-            await self._session.close()
-        self._session = None
+        """Close only a dedicated session owned by this client; never close shared or external sessions."""
+        if self._owned_session is not None and not self._owned_session.closed:
+            await self._owned_session.close()
+        self._owned_session = None
 
     def _session_or_new(self) -> aiohttp.ClientSession:
-        if self._session is None or self._session.closed:
-            # trust_env makes HTTPS_PROXY and friends work, which is how most people behind a
-            # corporate or regional proxy reach the API at all.
-            self._session = aiohttp.ClientSession(trust_env=True, headers={"User-Agent": USER_AGENT})
-        return self._session
+        if self._custom_session is not None:
+            return self._custom_session
+        if self._use_shared_session:
+            return get_shared_session()
+        if self._owned_session is None or self._owned_session.closed:
+            self._owned_session = _new_session()
+        return self._owned_session
 
     def _auth_headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.api_key}", "Accept": "application/json"}
@@ -244,6 +586,7 @@ class SpicyClient:
                     f"SpicyAPI answered HTTP {status} with a body that is not JSON; a proxy or "
                     "firewall between ComfyUI and api.spicyapi.ai may be intercepting the request",
                     status=status,
+                    retry_after=retry_after,
                 ) from error
 
             envelope = envelope if isinstance(envelope, dict) else {}
@@ -332,12 +675,14 @@ class SpicyClient:
                     f"task {task_id} did not finish within {int(timeout_seconds)} seconds; it may "
                     "still be running on SpicyAPI. Check it in the console under Logs."
                 )
+            retry_after: float | None = None
             try:
                 task = await self.get_task(task_id)
             except SpicyApiError as error:
                 # One failed poll is not a failed task: keep polling while the budget lasts.
                 if error.status and error.status < 500 and error.status not in (408, 429):
                     raise
+                retry_after = error.retry_after
                 task = None
             if task is not None:
                 if on_poll is not None:
@@ -349,7 +694,7 @@ class SpicyClient:
                     return task
                 if state not in TERMINAL_STATES and state not in ACTIVE_STATES:
                     raise SpicyApiError(f"unknown task state {state!r} for task {task_id}")
-            await interruptible_sleep(interval, self.interrupt_check)
+            await interruptible_sleep(_poll_delay(interval, retry_after), self.interrupt_check)
             interval = min(interval * 1.5, 10.0)
 
     # -- Managed workflows ------------------------------------------------
@@ -402,11 +747,13 @@ class SpicyClient:
                     f"workflow {workflow_id} did not finish within {int(timeout_seconds)} seconds; it may "
                     "still be running on SpicyAPI. Check it in the console under Logs."
                 )
+            retry_after: float | None = None
             try:
                 workflow = await self.get_workflow(workflow_id)
             except SpicyApiError as error:
                 if error.status and error.status < 500 and error.status not in (408, 429):
                     raise
+                retry_after = error.retry_after
                 workflow = None
             if workflow is not None:
                 if on_poll is not None:
@@ -418,40 +765,53 @@ class SpicyClient:
                     return workflow
                 if state not in TERMINAL_STATES and state not in ACTIVE_STATES:
                     raise SpicyApiError(f"unknown workflow state {state!r} for workflow {workflow_id}")
-            await interruptible_sleep(interval, self.interrupt_check)
+            await interruptible_sleep(_poll_delay(interval, retry_after), self.interrupt_check)
             interval = min(interval * 1.5, 10.0)
 
     # -- Files ------------------------------------------------------------
 
-    async def download_url(self, url: str, *, download: bool = False) -> dict[str, Any]:
-        """Refresh a short-lived signed download URL for an output asset."""
-        body: dict[str, Any] = {"url": url}
+    async def download_url(
+        self,
+        task_id: str,
+        *,
+        key: str | None = None,
+        download: bool = False,
+    ) -> dict[str, Any]:
+        """Create a short-lived signed download URL for an output asset of a task."""
+        clean_task_id = str(task_id or "").strip()
+        if not clean_task_id:
+            raise ValueError("task_id is required")
+        body: dict[str, Any] = {"taskId": clean_task_id}
+        if key:
+            body["key"] = str(key)
         if download:
             body["download"] = True
-        return await self.request("POST", "/api/v1/common/download-url", body=body)
+        data = await self.request("POST", "/api/v1/common/download-url", body=body)
+        if not isinstance(data, dict) or not isinstance(data.get("url"), str) or not data["url"]:
+            raise SpicyApiError("download-url response omitted url")
+        return data
 
-    async def upload(self, data: bytes, content_type: str) -> str:
-        """Ticket, PUT and commit. Returns the ``spicy://`` URI that goes into task input."""
+    async def _request_upload_ticket(self, size: int, content_type: str) -> dict[str, Any]:
         # The ticket is never retried: each one is a signed write authorisation against a tight
         # per-account fuse, and a second ticket does not make the first one usable.
         ticket = await self.request(
             "POST",
             "/api/v1/common/upload-url",
-            body={"contentType": content_type, "bytes": len(data)},
+            body={"contentType": content_type, "bytes": size},
             retryable=False,
         )
         max_bytes = ticket.get("maxBytes")
-        if isinstance(max_bytes, int) and len(data) > max_bytes:
-            raise SpicyApiError(f"the file is {len(data)} bytes but this upload accepts at most {max_bytes}")
+        if isinstance(max_bytes, int) and size > max_bytes:
+            raise SpicyApiError(f"the file is {size} bytes but this upload accepts at most {max_bytes}")
+        return ticket
+
+    async def _put_and_commit(self, ticket: Mapping[str, Any], payload: Any, put_headers: dict[str, str]) -> str:
         session = self._session_or_new()
-        # Every ticket header goes out exactly as received: Content-Type and Content-Length are
-        # both part of the signature. No Authorization header, the URL is its own credential.
-        put_headers = {str(k): str(v) for k, v in (ticket.get("headers") or {}).items()}
         try:
             async with session.request(
                 str(ticket.get("method") or "PUT"),
                 str(ticket["uploadUrl"]),
-                data=data,
+                data=payload,
                 headers=put_headers,
                 skip_auto_headers=("Content-Type",),
                 timeout=aiohttp.ClientTimeout(total=UPLOAD_TIMEOUT_SECONDS),
@@ -469,41 +829,175 @@ class SpicyClient:
             raise SpicyApiError("the upload was committed but no file URI came back")
         return uri
 
+    async def _stream_file_chunks(self, file_path: str, expected_size: int) -> AsyncIterator[bytes]:
+        handle = await asyncio.to_thread(open, file_path, "rb")
+        sent = 0
+        try:
+            while sent < expected_size:
+                if self.interrupt_check is not None:
+                    self.interrupt_check()
+                to_read = min(UPLOAD_CHUNK_BYTES, expected_size - sent)
+                chunk = await asyncio.to_thread(handle.read, to_read)
+                if not chunk:
+                    raise SpicyApiError(f"file changed size while uploading ({sent} of {expected_size} bytes read)")
+                sent += len(chunk)
+                yield chunk
+        finally:
+            await asyncio.to_thread(handle.close)
+
+    async def upload(self, data: bytes, content_type: str) -> str:
+        """Ticket, PUT and commit. Returns the ``spicy://`` URI that goes into task input."""
+        ticket = await self._request_upload_ticket(len(data), content_type)
+        # Every ticket header goes out exactly as received: Content-Type and Content-Length are
+        # both part of the signature. No Authorization header, the URL is its own credential.
+        put_headers = {str(k): str(v) for k, v in (ticket.get("headers") or {}).items()}
+        return await self._put_and_commit(ticket, data, put_headers)
+
+    async def upload_file(self, path: str | os.PathLike[str], content_type: str) -> str:
+        """Stream a local file to object storage in chunks without loading it all into memory."""
+        file_path = os.fspath(path)
+        size = await asyncio.to_thread(os.path.getsize, file_path)
+        ticket = await self._request_upload_ticket(size, content_type)
+        put_headers = {str(k): str(v) for k, v in (ticket.get("headers") or {}).items()}
+        # Signed object-storage PUTs require an exact Content-Length instead of chunked encoding.
+        if not any(k.lower() == "content-length" for k in put_headers):
+            put_headers["Content-Length"] = str(size)
+        payload: Any = b"" if size == 0 else self._stream_file_chunks(file_path, size)
+        return await self._put_and_commit(ticket, payload, put_headers)
+
     async def download(self, url: str, *, max_bytes: int = MAX_DOWNLOAD_BYTES) -> bytes:
-        """Fetch an output file. The signed URL is the credential; no API key is attached."""
+        """Fetch an output file into memory. The signed URL is the credential; no API key is attached."""
         session = self._session_or_new()
         last_error: Exception | None = None
         for attempt in range(MAX_RETRIES + 1):
             if self.interrupt_check is not None:
                 self.interrupt_check()
+            retry_after: float | None = None
             try:
                 async with session.get(url, timeout=aiohttp.ClientTimeout(total=DOWNLOAD_TIMEOUT_SECONDS)) as response:
+                    retry_after = _parse_retry_after(response.headers.get("Retry-After"))
                     if response.status in RETRYABLE_HTTP and attempt < MAX_RETRIES:
-                        last_error = SpicyApiError(f"HTTP {response.status}", status=response.status)
+                        last_error = SpicyApiError(
+                            f"HTTP {response.status}", status=response.status, retry_after=retry_after
+                        )
                     elif not 200 <= response.status < 300:
                         raise SpicyApiError(
                             f"downloading the result failed with HTTP {response.status}",
                             status=response.status,
+                            retry_after=retry_after,
                         )
                     else:
                         return await _read_capped(response, max_bytes)
             except (aiohttp.ClientError, asyncio.TimeoutError) as error:
                 last_error = error
             if attempt < MAX_RETRIES:
-                await interruptible_sleep(_retry_delay(attempt, None), self.interrupt_check)
+                await interruptible_sleep(_retry_delay(attempt, retry_after), self.interrupt_check)
+        raise SpicyApiError(f"downloading the result failed: {last_error!r}")
+
+    async def download_to_file(
+        self,
+        url: str,
+        dest_path: str | os.PathLike[str] | None = None,
+        *,
+        directory: str | os.PathLike[str] | None = None,
+        suffix: str = "",
+        max_bytes: int = MAX_DOWNLOAD_BYTES,
+    ) -> Path:
+        """Stream an output file directly to disk in chunks while enforcing ``max_bytes``."""
+        session = self._session_or_new()
+        target = Path(dest_path) if dest_path is not None else None
+        target_dir = target.parent if target is not None else (Path(directory) if directory is not None else None)
+        if target_dir is not None:
+            await asyncio.to_thread(target_dir.mkdir, parents=True, exist_ok=True)
+        temp_suffix = suffix or (target.suffix if target is not None else "")
+
+        last_error: Exception | None = None
+        for attempt in range(MAX_RETRIES + 1):
+            if self.interrupt_check is not None:
+                self.interrupt_check()
+            retry_after: float | None = None
+            temp_path: str | None = None
+            handle: Any = None
+            try:
+                async with session.get(url, timeout=aiohttp.ClientTimeout(total=DOWNLOAD_TIMEOUT_SECONDS)) as response:
+                    retry_after = _parse_retry_after(response.headers.get("Retry-After"))
+                    if response.status in RETRYABLE_HTTP and attempt < MAX_RETRIES:
+                        last_error = SpicyApiError(
+                            f"HTTP {response.status}", status=response.status, retry_after=retry_after
+                        )
+                    elif not 200 <= response.status < 300:
+                        raise SpicyApiError(
+                            f"downloading the result failed with HTTP {response.status}",
+                            status=response.status,
+                            retry_after=retry_after,
+                        )
+                    else:
+                        if response.content_length is not None and response.content_length > max_bytes:
+                            raise SpicyApiError(f"response body exceeded the local limit of {max_bytes} bytes")
+                        fd, temp_path = await asyncio.to_thread(
+                            tempfile.mkstemp,
+                            prefix=".spicyapi-dl-" if target is not None else "spicyapi-dl-",
+                            suffix=temp_suffix,
+                            dir=str(target_dir) if target_dir is not None else None,
+                        )
+                        handle = os.fdopen(fd, "wb")
+                        total = 0
+                        async for chunk in response.content.iter_chunked(DOWNLOAD_CHUNK_BYTES):
+                            if self.interrupt_check is not None:
+                                self.interrupt_check()
+                            total += len(chunk)
+                            if total > max_bytes:
+                                raise SpicyApiError(f"response body exceeded the local limit of {max_bytes} bytes")
+                            await asyncio.to_thread(handle.write, chunk)
+                        await asyncio.to_thread(handle.close)
+                        handle = None
+                        if target is not None:
+                            await asyncio.to_thread(os.replace, temp_path, target)
+                            temp_path = None
+                            return target
+                        final_path = Path(temp_path)
+                        temp_path = None
+                        return final_path
+            except (aiohttp.ClientError, asyncio.TimeoutError) as error:
+                last_error = error
+                if handle is not None:
+                    with contextlib.suppress(OSError):
+                        await asyncio.to_thread(handle.close)
+                if temp_path is not None:
+                    with contextlib.suppress(OSError):
+                        await asyncio.to_thread(os.unlink, temp_path)
+            except BaseException:
+                if handle is not None:
+                    with contextlib.suppress(OSError):
+                        handle.close()
+                if temp_path is not None:
+                    with contextlib.suppress(OSError):
+                        os.unlink(temp_path)
+                raise
+            if attempt < MAX_RETRIES:
+                await interruptible_sleep(_retry_delay(attempt, retry_after), self.interrupt_check)
         raise SpicyApiError(f"downloading the result failed: {last_error!r}")
 
     # -- Chat (OpenAI-compatible surface) ---------------------------------
 
     async def chat_completion(self, body: Mapping[str, Any], *, idempotency_key: str) -> dict[str, Any]:
-        """POST /v1/chat/completions. Errors there use the OpenAI shape, not the envelope."""
+        """POST /v1/chat/completions, streaming SSE internally by default to avoid idle timeouts."""
         session = self._session_or_new()
+        req_body: dict[str, Any] = dict(body)
+        if "stream" not in req_body:
+            req_body["stream"] = True
+        if req_body.get("stream"):
+            raw_opts = req_body.get("stream_options")
+            stream_options = dict(raw_opts) if isinstance(raw_opts, Mapping) else {}
+            stream_options.setdefault("include_usage", True)
+            req_body["stream_options"] = stream_options
         headers = {
             **self._auth_headers(),
+            "Accept": "text/event-stream, application/json",
             "Content-Type": "application/json",
             "Idempotency-Key": idempotency_key,
         }
-        payload = json.dumps(dict(body), separators=(",", ":")).encode()
+        payload = json.dumps(req_body, separators=(",", ":")).encode()
         for attempt in range(MAX_RETRIES + 1):
             if self.interrupt_check is not None:
                 self.interrupt_check()
@@ -516,27 +1010,48 @@ class SpicyClient:
                 ) as response:
                     status = response.status
                     retry_after = _parse_retry_after(response.headers.get("Retry-After"))
+                    header_request_id = str(response.headers.get("X-Request-Id") or "")
+                    content_type = (response.headers.get("Content-Type") or "").lower()
+
+                    if 200 <= status < 300 and "text/event-stream" in content_type:
+                        return await _read_chat_sse(
+                            response,
+                            interrupt_check=self.interrupt_check,
+                            fallback_request_id=header_request_id,
+                        )
+
                     raw = await _read_capped(response, MAX_JSON_BYTES)
             except (aiohttp.ClientError, asyncio.TimeoutError) as error:
                 if attempt < MAX_RETRIES:
                     await interruptible_sleep(_retry_delay(attempt, None), self.interrupt_check)
                     continue
                 raise SpicyApiError(f"network request to SpicyAPI failed: {error!r}") from error
+
             try:
                 parsed = json.loads(raw)
             except (ValueError, UnicodeDecodeError):
                 parsed = {}
-            if 200 <= status < 300 and isinstance(parsed, dict):
-                return parsed
-            if status in RETRYABLE_HTTP and attempt < MAX_RETRIES:
+            parsed_dict = parsed if isinstance(parsed, dict) else {}
+
+            if 200 <= status < 300 and parsed_dict:
+                # Non-streaming calls kept alive past ~30s can deliver a late error object in a 200 body.
+                if isinstance(parsed_dict.get("error"), Mapping):
+                    err = _chat_error_from_body(
+                        parsed_dict, status=status, fallback_request_id=header_request_id, retry_after=retry_after
+                    )
+                    if err.code not in NON_RETRYABLE_CODES and err.code in RETRYABLE_CODES and attempt < MAX_RETRIES:
+                        await interruptible_sleep(_retry_delay(attempt, retry_after), self.interrupt_check)
+                        continue
+                    raise err
+                return parsed_dict
+
+            code = _extract_error_code(parsed_dict)
+            resend_helps = code not in NON_RETRYABLE_CODES and (status in RETRYABLE_HTTP or code in RETRYABLE_CODES)
+            if resend_helps and attempt < MAX_RETRIES:
                 await interruptible_sleep(_retry_delay(attempt, retry_after), self.interrupt_check)
                 continue
-            error = parsed.get("error") if isinstance(parsed, dict) else None
-            message = error.get("message") if isinstance(error, dict) else None
-            raise SpicyApiError(
-                message or f"chat request failed with HTTP {status}",
-                status=status,
-                request_id=str((parsed or {}).get("request_id") or ""),
+            raise _chat_error_from_body(
+                parsed_dict, status=status, fallback_request_id=header_request_id, retry_after=retry_after
             )
         raise AssertionError("retry loop exited unexpectedly")
 

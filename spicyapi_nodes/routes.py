@@ -12,7 +12,7 @@ from typing import Any
 from aiohttp import web
 
 from . import VERSION, catalog, config
-from .client import SpicyApiError, SpicyClient
+from .client import SpicyApiError, SpicyClient, close_shared_session
 
 log = logging.getLogger("spicyapi")
 
@@ -179,5 +179,12 @@ def register() -> None:
         except SpicyApiError as error:
             return web.json_response({"ok": False, "message": str(error)}, status=502)
         return web.json_response({"ok": True, **{k: data.get(k) for k in ("available", "held", "total")}})
+
+    app = getattr(PromptServer.instance, "app", None)
+    if app is not None and hasattr(app, "on_shutdown"):
+        async def _close_http_pool(_app: web.Application) -> None:
+            await close_shared_session()
+
+        app.on_shutdown.append(_close_http_pool)
 
     _registered = True
