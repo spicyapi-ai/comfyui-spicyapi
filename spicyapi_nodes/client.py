@@ -1193,6 +1193,8 @@ class SpicyClient:
             code = _extract_error_code(parsed_dict)
             resend_helps = code not in NON_RETRYABLE_CODES and (status in RETRYABLE_HTTP or code in RETRYABLE_CODES)
             if resend_helps and attempt < MAX_RETRIES:
+                # An edge 408/5xx does not prove the origin dropped the request.
+                had_network_failure = had_network_failure or status == 408 or status >= 500
                 await interruptible_sleep(_retry_delay(attempt, retry_after), self.interrupt_check)
                 continue
             raise _chat_error_from_body(

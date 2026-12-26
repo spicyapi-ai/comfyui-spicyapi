@@ -602,6 +602,183 @@ class UploadCacheRetryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught.exception.status, 400)
         self.assertTrue(caught.exception.maybe_accepted)
 
+    async def test_chat_node_with_cached_image_does_not_rebill_on_400_after_edge_408_or_5xx(self):
+        nodes = _install_comfy_stubs(self)
+        for name in ("NO_PROXY", "no_proxy"):
+            previous = os.environ.get(name)
+            os.environ[name] = "127.0.0.1,localhost"
+            self.addCleanup(lambda n=name, v=previous: os.environ.pop(n) if v is None else os.environ.__setitem__(n, v))
+
+        async def run_case(first_status: int, reason: str) -> None:
+            nodes._upload_cache.clear()
+            chat_keys: list[str] = []
+            upload_tickets = 0
+            base_url = ""
+
+            async def handle_raw(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+                nonlocal upload_tickets
+                try:
+                    head = await reader.readuntil(b"\r\n\r\n")
+                    lines = head.decode("latin1").split("\r\n")
+                    path = lines[0].split(" ")[1]
+                    headers_map: dict[str, str] = {}
+                    for line in lines[1:]:
+                        if ":" in line:
+                            k, v = line.split(":", 1)
+                            headers_map[k.strip().lower()] = v.strip()
+                    length = int(headers_map.get("content-length", "0"))
+                    if length:
+                        await reader.readexactly(length)
+
+                    if path == "/api/v1/common/upload-url":
+                        upload_tickets += 1
+                        ticket_body = json.dumps(
+                            {
+                                "code": 200,
+                                "data": {
+                                    "fileId": f"fil_reup_{upload_tickets}",
+                                    "method": "PUT",
+                                    "uploadUrl": f"{base_url}/upload/{upload_tickets}",
+                                    "headers": {"Content-Type": "image/png"},
+                                    "maxBytes": 1024 * 1024,
+                                },
+                            }
+                        ).encode()
+                        writer.write(
+                            b"HTTP/1.1 200 OK\r\n"
+                            b"Content-Type: application/json\r\n"
+                            b"Connection: close\r\n"
+                            + f"Content-Length: {len(ticket_body)}\r\n\r\n".encode("ascii")
+                            + ticket_body
+                        )
+                        await writer.drain()
+                        return
+
+                    if path.startswith("/upload/"):
+                        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        await writer.drain()
+                        return
+
+                    if path.startswith("/api/v1/files/") and path.endswith("/commit"):
+                        commit_body = json.dumps(
+                            {"code": 200, "data": {"uri": f"spicy://f/fil_reup_{upload_tickets}"}}
+                        ).encode()
+                        writer.write(
+                            b"HTTP/1.1 200 OK\r\n"
+                            b"Content-Type: application/json\r\n"
+                            b"Connection: close\r\n"
+                            + f"Content-Length: {len(commit_body)}\r\n\r\n".encode("ascii")
+                            + commit_body
+                        )
+                        await writer.drain()
+                        return
+
+                    key = headers_map.get("idempotency-key", "")
+                    chat_keys.append(key)
+                    if len(chat_keys) == 1:
+                        edge_body = json.dumps({"error": {"message": reason}}).encode()
+                        writer.write(
+                            f"HTTP/1.1 {first_status} {reason}\r\n".encode("ascii")
+                            + b"Content-Type: application/json\r\n"
+                            + b"Connection: close\r\n"
+                            + f"Content-Length: {len(edge_body)}\r\n\r\n".encode("ascii")
+                            + edge_body
+                        )
+                        await writer.drain()
+                        return
+
+                    if key == chat_keys[0]:
+                        replay_body = json.dumps(
+                            {
+                                "error": {
+                                    "type": "invalid_request_error",
+                                    "code": "invalid_request",
+                                    "message": "Idempotency-Key was already used for another request",
+                                }
+                            }
+                        ).encode()
+                        writer.write(
+                            b"HTTP/1.1 400 Bad Request\r\n"
+                            b"Content-Type: application/json\r\n"
+                            b"Connection: close\r\n"
+                            + f"Content-Length: {len(replay_body)}\r\n\r\n".encode("ascii")
+                            + replay_body
+                        )
+                        await writer.drain()
+                        return
+
+                    # Any second idempotency key would be accepted and billed a second time.
+                    second_bill_body = json.dumps(
+                        {
+                            "id": "chatcmpl_rebilled",
+                            "choices": [{"index": 0, "message": {"role": "assistant", "content": "rebilled"}}],
+                        }
+                    ).encode()
+                    writer.write(
+                        b"HTTP/1.1 200 OK\r\n"
+                        b"Content-Type: application/json\r\n"
+                        b"Connection: close\r\n"
+                        + f"Content-Length: {len(second_bill_body)}\r\n\r\n".encode("ascii")
+                        + second_bill_body
+                    )
+                    await writer.drain()
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+
+            raw_server = await asyncio.start_server(handle_raw, "127.0.0.1", 0)
+            port = raw_server.sockets[0].getsockname()[1]
+            base_url = f"http://127.0.0.1:{port}"
+            try:
+                class _SeedClient:
+                    def __init__(self) -> None:
+                        self.api_key = "sp_live_test"
+                        self.base_url = base_url
+
+                    async def upload(self, data: bytes, content_type: str) -> str:
+                        return "spicy://f/cached_chat_img"
+
+                await nodes._upload(_SeedClient(), b"img-bytes", "image/png")
+
+                chat_cls = nodes.make_chat_node([{"model": "deepseek/v4.1-flash/chat"}])
+                self.assertIsNotNone(chat_cls)
+                with (
+                    mock.patch.object(nodes, "SpicyClient", SpicyClient),
+                    mock.patch.object(nodes, "_interrupt_check", return_value=None),
+                    mock.patch("spicyapi_nodes.client.interruptible_sleep", new=mock.AsyncMock()),
+                    mock.patch.object(nodes.config, "get_api_key", return_value=("sp_live_test", "file")),
+                    mock.patch.object(nodes.config, "get_base_url", return_value=base_url),
+                    self.assertRaises(SpicyApiError) as caught,
+                ):
+                    await chat_cls.execute(
+                        model="deepseek/v4.1-flash/chat",
+                        prompt="describe this image",
+                        system="",
+                        max_tokens=100,
+                        temperature=-1.0,
+                        seed=0,
+                        images={"image_0": "img"},
+                    )
+
+                self.assertEqual(len(chat_keys), 2)
+                self.assertEqual(len(set(chat_keys)), 1)
+                self.assertEqual(upload_tickets, 0)
+                self.assertEqual(caught.exception.status, 400)
+                self.assertTrue(caught.exception.maybe_accepted)
+            finally:
+                await close_shared_session()
+                raw_server.close()
+                await raw_server.wait_closed()
+
+        for first_status, reason in (
+            (504, "Gateway Timeout"),
+            (502, "Bad Gateway"),
+            (500, "Internal Server Error"),
+            (408, "Request Timeout"),
+        ):
+            with self.subTest(first_status=first_status):
+                await run_case(first_status, reason)
+
 
 if __name__ == "__main__":
     unittest.main()
