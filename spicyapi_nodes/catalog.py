@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -84,13 +85,21 @@ def cache_ttl_seconds() -> float:
     return max(0.0, value)
 
 
+def cache_scope(base_url: str, api_key: str) -> str:
+    """Return an opaque scope hash tying cached catalogue data to the base URL and API key."""
+    return hashlib.sha256(f"{base_url.rstrip('/')}\n{api_key}".encode()).hexdigest()[:32]
+
+
 def _is_cache_fresh(
     cached: dict[str, Any] | None,
     *,
+    expected_scope: str | None = None,
     now: float | None = None,
     ttl_seconds: float | None = None,
 ) -> bool:
     if not cached or not cached.get("items"):
+        return False
+    if expected_scope is not None and cached.get("scope") != expected_scope:
         return False
     ttl = cache_ttl_seconds() if ttl_seconds is None else max(0.0, float(ttl_seconds))
     if ttl <= 0:
@@ -115,13 +124,16 @@ def _read_json(path: Path) -> dict[str, Any] | None:
     return data
 
 
-def write_cache(items: list[dict[str, Any]]) -> None:
+def write_cache(items: list[dict[str, Any]], *, scope: str | None = None) -> None:
+    if scope is None:
+        api_key, _ = config.get_api_key()
+        scope = cache_scope(config.get_base_url(), api_key)
     directory = config.config_dir()
     directory.mkdir(parents=True, exist_ok=True)
     fd, temp_path = tempfile.mkstemp(prefix=".catalog-", suffix=".json", dir=directory)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump({"fetchedAt": int(time.time()), "items": items}, handle)
+            json.dump({"fetchedAt": int(time.time()), "scope": scope, "items": items}, handle)
         os.replace(temp_path, _cache_path())
     except BaseException:
         with contextlib.suppress(OSError):
@@ -173,17 +185,18 @@ async def load(
 ) -> tuple[list[dict[str, Any]], str, int | None]:
     """Return (items, source, fetchedAt). Source is live, cache, snapshot or empty."""
     cached = _read_json(_cache_path())
-    if not force_refresh and _is_cache_fresh(cached):
+    api_key, _ = config.get_api_key()
+    expected_scope = cache_scope(config.get_base_url(), api_key) if api_key else None
+    if not force_refresh and _is_cache_fresh(cached, expected_scope=expected_scope):
         return cached["items"], "cache", cached.get("fetchedAt")
 
-    api_key, _ = config.get_api_key()
     if api_key and allow_live:
         try:
             items = await fetch_live(api_key)
             if items:
                 fetched_at = int(time.time())
                 try:
-                    write_cache(items)
+                    write_cache(items, scope=expected_scope)
                 except OSError as error:
                     log.warning("SpicyAPI: could not write the catalogue cache: %s", error)
                 return items, "live", fetched_at

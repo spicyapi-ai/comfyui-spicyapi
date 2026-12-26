@@ -75,8 +75,9 @@ CHAT_DEFAULTS = ("google/gemini-3.7-flash/chat", "google/gemini-3-flash-preview/
 DEFAULT_TASK_TIMEOUT_SECONDS = 3600
 _UPLOAD_FIELD_KINDS = frozenset({"image", "images", "video", "videos", "audio", "audios", "file"})
 
-# Bounded LRU cache: (account hash, sha256) -> (spicy:// URI, uploaded at). Uploaded files are kept
-# for a day, so re-running a workflow with a different prompt does not send the same picture again.
+# Bounded LRU cache: (account scope hash, sha256) -> (spicy:// URI, uploaded at). Uploaded files
+# are kept for a day, so re-running a workflow with a different prompt does not send the same
+# picture again.
 _upload_cache: OrderedDict[tuple[str, str], tuple[str, float]] = OrderedDict()
 
 
@@ -138,6 +139,12 @@ def _sha256_file(path: str, chunk_size: int = 256 * 1024) -> str:
     return hasher.hexdigest()
 
 
+def _upload_account_scope(client: SpicyClient) -> str:
+    base_url = str(getattr(client, "base_url", "") or "").rstrip("/")
+    api_key = str(getattr(client, "api_key", "") or "")
+    return hashlib.sha256(f"{base_url}\n{api_key}".encode()).hexdigest()[:16]
+
+
 async def _upload(
     client: SpicyClient,
     data: bytes,
@@ -145,7 +152,7 @@ async def _upload(
     *,
     reused_cache: set[tuple[str, str]] | None = None,
 ) -> str:
-    account = hashlib.sha256(client.api_key.encode()).hexdigest()[:16]
+    account = _upload_account_scope(client)
     digest = await asyncio.to_thread(_sha256_bytes, data)
     key = (account, digest)
     cached = _cache_get_upload(key)
@@ -165,7 +172,7 @@ async def _upload_file(
     *,
     reused_cache: set[tuple[str, str]] | None = None,
 ) -> str:
-    account = hashlib.sha256(client.api_key.encode()).hexdigest()[:16]
+    account = _upload_account_scope(client)
     digest = await asyncio.to_thread(_sha256_file, path)
     key = (account, digest)
     cached = _cache_get_upload(key)
@@ -201,8 +208,11 @@ def _is_stale_upload_error(error: SpicyApiError) -> bool:
 
     SpicyAPI localises error messages to the account's API error language, so we never branch on the
     message text. Specific business codes such as 40004 (unsupported parameter combination) are left
-    alone.
+    alone. Errors from an attempt that may already have been accepted are never re-submitted under
+    a fresh idempotency key.
     """
+    if getattr(error, "maybe_accepted", False):
+        return False
     return error.status == 400 and error.code in (None, 400)
 
 

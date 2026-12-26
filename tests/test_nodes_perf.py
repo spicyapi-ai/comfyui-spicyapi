@@ -166,6 +166,48 @@ class NodesPerformanceTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(nodes._cache_get_upload(first_key))
         self.assertNotIn(first_key, nodes._upload_cache)
 
+    async def test_upload_cache_isolates_entries_by_base_url(self):
+        nodes = _install_comfy_stubs(self)
+        bytes_uploads: list[str] = []
+        file_uploads: list[str] = []
+
+        class ScopedClient:
+            def __init__(self, api_key: str, base_url: str, label: str):
+                self.api_key = api_key
+                self.base_url = base_url
+                self.label = label
+
+            async def upload(self, data: bytes, content_type: str) -> str:
+                bytes_uploads.append(self.label)
+                return f"spicy://{self.label}/bytes"
+
+            async def upload_file(self, path: str, content_type: str) -> str:
+                file_uploads.append(self.label)
+                return f"spicy://{self.label}/file"
+
+        client_a = ScopedClient("sk-shared", "https://api-a.example", "a")
+        client_a_slash = ScopedClient("sk-shared", "https://api-a.example/", "a-slash")
+        client_b = ScopedClient("sk-shared", "https://api-b.example", "b")
+
+        self.assertEqual(await nodes._upload(client_a, b"same", "image/png"), "spicy://a/bytes")
+        # Same base_url (ignoring trailing slash) hits the cache.
+        self.assertEqual(await nodes._upload(client_a_slash, b"same", "image/png"), "spicy://a/bytes")
+        # Different base_url with the same API key must not reuse endpoint A's URI.
+        self.assertEqual(await nodes._upload(client_b, b"same", "image/png"), "spicy://b/bytes")
+        self.assertEqual(bytes_uploads, ["a", "b"])
+
+        with tempfile.NamedTemporaryFile(delete=False) as handle:
+            handle.write(b"same-file-bytes")
+            sample_path = Path(handle.name)
+        self.addCleanup(lambda: sample_path.unlink(missing_ok=True))
+
+        self.assertEqual(await nodes._upload_file(client_a, str(sample_path), "application/pdf"), "spicy://a/file")
+        self.assertEqual(
+            await nodes._upload_file(client_a_slash, str(sample_path), "application/pdf"), "spicy://a/file"
+        )
+        self.assertEqual(await nodes._upload_file(client_b, str(sample_path), "application/pdf"), "spicy://b/file")
+        self.assertEqual(file_uploads, ["a", "b"])
+
     async def test_multi_image_and_chat_uploads_run_concurrently_bounded_and_preserve_order(self):
         nodes = _install_comfy_stubs(self)
         active = 0
@@ -358,10 +400,20 @@ class NodesPerformanceTest(unittest.IsolatedAsyncioTestCase):
             [f"spicy://f/chat_{i}" for i in range(4)],
         )
 
-    def test_media_decode_video_file_tracks_and_cleans_up_on_gc(self):
+    def test_media_decode_video_file_tracks_for_exit_cleanup_and_survives_gc_for_as_trimmed(self):
         class FakeVideoFromFile:
-            def __init__(self, path: str):
+            def __init__(self, path: str, *, start: float = 0.0, duration: float | None = None):
                 self.path = path
+                self.start = start
+                self.duration = duration
+
+            def as_trimmed(self, start: float, duration: float) -> FakeVideoFromFile:
+                # Matches ComfyUI's VideoFromFile.as_trimmed, which returns a new wrapper sharing
+                # the same underlying on-disk file path.
+                return FakeVideoFromFile(self.path, start=start, duration=duration)
+
+            def read_bytes(self) -> bytes:
+                return Path(self.path).read_bytes()
 
         comfy_api = types.ModuleType("comfy_api")
         comfy_api_latest = types.ModuleType("comfy_api.latest")
@@ -406,8 +458,17 @@ class NodesPerformanceTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(video.path, str(path))
             self.assertIn(str(path), real_media._TEMP_VIDEO_PATHS)
             self.assertTrue(path.exists())
+
+            trimmed = video.as_trimmed(1.0, 2.0)
             del video
             gc.collect()
+            # Dropping the original VideoFromFile must not delete the file shared by as_trimmed.
+            self.assertTrue(path.exists())
+            self.assertEqual(trimmed.read_bytes(), b"fake-mp4")
+            self.assertIn(str(path), real_media._TEMP_VIDEO_PATHS)
+
+            # Process-exit cleanup removes the temporary file and clears the tracking set.
+            real_media._cleanup_all_temp_videos()
             self.assertFalse(path.exists())
             self.assertNotIn(str(path), real_media._TEMP_VIDEO_PATHS)
 

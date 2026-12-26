@@ -12,7 +12,6 @@ import contextlib
 import io
 import os
 import wave
-import weakref
 from typing import Any
 
 import numpy as np
@@ -22,8 +21,9 @@ from PIL import Image
 MAX_IMAGE_UPLOAD_BYTES = 10 * 1024 * 1024
 MAX_MEDIA_UPLOAD_BYTES = 90 * 1024 * 1024
 
-# Tracks temporary video files backing live VideoFromFile objects so they are cleaned up when the
-# video output is garbage-collected or when the process exits.
+# Tracks temporary video files backing VideoFromFile objects so they are cleaned up when the
+# process exits. Derived objects such as VideoFromFile.as_trimmed can share the same file path
+# after the original wrapper is garbage-collected, so files are never unlinked on GC.
 _TEMP_VIDEO_PATHS: set[str] = set()
 
 
@@ -43,10 +43,8 @@ def _cleanup_all_temp_videos() -> None:
 atexit.register(_cleanup_all_temp_videos)
 
 
-def _track_temp_video(video: Any, file_path: str) -> None:
+def _track_temp_video(file_path: str) -> None:
     _TEMP_VIDEO_PATHS.add(file_path)
-    with contextlib.suppress(TypeError):
-        weakref.finalize(video, cleanup_temp_file, file_path)
 
 
 def split_image_batch(images: torch.Tensor | None) -> list[torch.Tensor]:
@@ -168,12 +166,12 @@ def decode_video(blob: bytes) -> Any:
 
 
 def decode_video_file(path: str | os.PathLike[str]) -> Any:
-    """Wrap an on-disk temporary video file in ComfyUI's VideoFromFile with lifetime cleanup."""
+    """Wrap an on-disk temporary video file in ComfyUI's VideoFromFile and register it for exit cleanup."""
     from comfy_api.latest import InputImpl
 
     file_path = os.fspath(path)
     video = InputImpl.VideoFromFile(file_path)
-    _track_temp_video(video, file_path)
+    _track_temp_video(file_path)
     return video
 
 

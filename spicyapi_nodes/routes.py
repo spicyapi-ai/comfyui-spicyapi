@@ -45,7 +45,7 @@ async def _refresh_catalog(api_key: str) -> dict[str, Any]:
         items = await catalog.fetch_live(api_key)
     except Exception as error:
         return {"refreshed": False, "message": str(error)}
-    catalog.write_cache(items)
+    catalog.write_cache(items, scope=catalog.cache_scope(config.get_base_url(), api_key))
     live = {item["model"] for item in items}
     added = sorted(live - STATE["models"])
     return {

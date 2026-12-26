@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
+import os
 import sys
 import types
 import unittest
@@ -13,7 +16,7 @@ except ImportError:  # pragma: no cover
     aiohttp = None
 
 if aiohttp is not None:
-    from spicyapi_nodes.client import SpicyApiError
+    from spicyapi_nodes.client import SpicyApiError, SpicyClient, close_shared_session
     from spicyapi_nodes.fields import FieldSpec, OutputPlan
 
 
@@ -385,6 +388,219 @@ class UploadCacheRetryTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(workflow_urls, ["spicy://f/wf_old", "spicy://f/wf_new"])
         self.assertEqual(chat_urls, ["spicy://f/chat_old", "spicy://f/chat_new"])
+
+    async def test_stale_upload_guard_ignores_maybe_accepted_errors(self):
+        nodes = _install_comfy_stubs(self)
+        self.assertTrue(nodes._is_stale_upload_error(SpicyApiError("expired", status=400, code=None)))
+        self.assertTrue(nodes._is_stale_upload_error(SpicyApiError("expired", status=400, code=400)))
+        self.assertFalse(
+            nodes._is_stale_upload_error(SpicyApiError("already used", status=400, code=None, maybe_accepted=True))
+        )
+        self.assertFalse(
+            nodes._is_stale_upload_error(SpicyApiError("already used", status=400, code=400, maybe_accepted=True))
+        )
+
+    async def test_chat_node_with_cached_image_does_not_retry_or_rebill_on_2xx_sse_disconnect(self):
+        nodes = _install_comfy_stubs(self)
+        for name in ("NO_PROXY", "no_proxy"):
+            previous = os.environ.get(name)
+            os.environ[name] = "127.0.0.1,localhost"
+            self.addCleanup(lambda n=name, v=previous: os.environ.pop(n) if v is None else os.environ.__setitem__(n, v))
+
+        chat_keys: list[str] = []
+        upload_tickets = 0
+
+        async def handle_raw(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            nonlocal upload_tickets
+            try:
+                head = await reader.readuntil(b"\r\n\r\n")
+                lines = head.decode("latin1").split("\r\n")
+                path = lines[0].split(" ")[1]
+                headers_map: dict[str, str] = {}
+                for line in lines[1:]:
+                    if ":" in line:
+                        k, v = line.split(":", 1)
+                        headers_map[k.strip().lower()] = v.strip()
+                length = int(headers_map.get("content-length", "0"))
+                if length:
+                    await reader.readexactly(length)
+
+                if path == "/api/v1/common/upload-url":
+                    upload_tickets += 1
+                    body = json.dumps({"code": 500, "msg": "should not re-upload"}).encode()
+                    writer.write(
+                        b"HTTP/1.1 500 Internal Server Error\r\n"
+                        b"Content-Type: application/json\r\n"
+                        b"Connection: close\r\n"
+                        + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+                        + body
+                    )
+                    await writer.drain()
+                    return
+
+                chat_keys.append(headers_map.get("idempotency-key", ""))
+                chunk = (
+                    b'data: {"id":"c_live","choices":[{"index":0,'
+                    b'"delta":{"role":"assistant","content":"Half"}}]}\n\n'
+                )
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: text/event-stream\r\n"
+                    b"Transfer-Encoding: chunked\r\n"
+                    b"\r\n"
+                    + f"{len(chunk):x}\r\n".encode("ascii")
+                    + chunk
+                    + b"\r\n"
+                )
+                await writer.drain()
+            finally:
+                # Disconnect mid-stream without sending chunked EOF or [DONE].
+                writer.close()
+                await writer.wait_closed()
+
+        raw_server = await asyncio.start_server(handle_raw, "127.0.0.1", 0)
+        port = raw_server.sockets[0].getsockname()[1]
+        base_url = f"http://127.0.0.1:{port}"
+        self.addAsyncCleanup(close_shared_session)
+        self.addAsyncCleanup(raw_server.wait_closed)
+        self.addCleanup(raw_server.close)
+
+        # Pre-seed the upload cache so the chat node hits a cached image URI.
+        class _SeedClient:
+            def __init__(self) -> None:
+                self.api_key = "sp_live_test"
+                self.base_url = base_url
+
+            async def upload(self, data: bytes, content_type: str) -> str:
+                return "spicy://f/cached_chat_img"
+
+        await nodes._upload(_SeedClient(), b"img-bytes", "image/png")
+
+        chat_cls = nodes.make_chat_node([{"model": "deepseek/v4.1-flash/chat"}])
+        self.assertIsNotNone(chat_cls)
+        with (
+            mock.patch.object(nodes, "SpicyClient", SpicyClient),
+            mock.patch.object(nodes, "_interrupt_check", return_value=None),
+            mock.patch("spicyapi_nodes.client.interruptible_sleep", new=mock.AsyncMock()),
+            mock.patch.object(nodes.config, "get_api_key", return_value=("sp_live_test", "file")),
+            mock.patch.object(nodes.config, "get_base_url", return_value=base_url),
+            self.assertRaises(SpicyApiError) as caught,
+        ):
+            await chat_cls.execute(
+                model="deepseek/v4.1-flash/chat",
+                prompt="describe this image",
+                system="",
+                max_tokens=100,
+                temperature=-1.0,
+                seed=0,
+                images={"image_0": "img"},
+            )
+
+        self.assertEqual(len(chat_keys), 1)
+        self.assertEqual(upload_tickets, 0)
+        self.assertTrue(caught.exception.maybe_accepted)
+        self.assertIn("billed", str(caught.exception))
+
+    async def test_chat_node_with_cached_image_does_not_rebill_on_400_after_network_disconnect(self):
+        nodes = _install_comfy_stubs(self)
+        for name in ("NO_PROXY", "no_proxy"):
+            previous = os.environ.get(name)
+            os.environ[name] = "127.0.0.1,localhost"
+            self.addCleanup(lambda n=name, v=previous: os.environ.pop(n) if v is None else os.environ.__setitem__(n, v))
+
+        chat_keys: list[str] = []
+        upload_tickets = 0
+
+        async def handle_raw(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            nonlocal upload_tickets
+            try:
+                head = await reader.readuntil(b"\r\n\r\n")
+                lines = head.decode("latin1").split("\r\n")
+                path = lines[0].split(" ")[1]
+                headers_map: dict[str, str] = {}
+                for line in lines[1:]:
+                    if ":" in line:
+                        k, v = line.split(":", 1)
+                        headers_map[k.strip().lower()] = v.strip()
+                length = int(headers_map.get("content-length", "0"))
+                if length:
+                    await reader.readexactly(length)
+
+                if path == "/api/v1/common/upload-url":
+                    upload_tickets += 1
+                    body = json.dumps({"code": 500, "msg": "must not re-upload"}).encode()
+                    writer.write(
+                        b"HTTP/1.1 500 Internal Server Error\r\n"
+                        b"Content-Type: application/json\r\n"
+                        b"Connection: close\r\n"
+                        + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+                        + body
+                    )
+                    await writer.drain()
+                    return
+
+                chat_keys.append(headers_map.get("idempotency-key", ""))
+                if len(chat_keys) == 1:
+                    # Drop the connection before responding (server accepted and billed).
+                    return
+                body = json.dumps(
+                    {"error": {"type": "invalid_request_error", "code": "invalid_request", "message": "already used"}}
+                ).encode()
+                writer.write(
+                    b"HTTP/1.1 400 Bad Request\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"Connection: close\r\n"
+                    + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+                    + body
+                )
+                await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        raw_server = await asyncio.start_server(handle_raw, "127.0.0.1", 0)
+        port = raw_server.sockets[0].getsockname()[1]
+        base_url = f"http://127.0.0.1:{port}"
+        self.addAsyncCleanup(close_shared_session)
+        self.addAsyncCleanup(raw_server.wait_closed)
+        self.addCleanup(raw_server.close)
+
+        class _SeedClient:
+            def __init__(self) -> None:
+                self.api_key = "sp_live_test"
+                self.base_url = base_url
+
+            async def upload(self, data: bytes, content_type: str) -> str:
+                return "spicy://f/cached_chat_img"
+
+        await nodes._upload(_SeedClient(), b"img-bytes", "image/png")
+
+        chat_cls = nodes.make_chat_node([{"model": "deepseek/v4.1-flash/chat"}])
+        self.assertIsNotNone(chat_cls)
+        with (
+            mock.patch.object(nodes, "SpicyClient", SpicyClient),
+            mock.patch.object(nodes, "_interrupt_check", return_value=None),
+            mock.patch("spicyapi_nodes.client.interruptible_sleep", new=mock.AsyncMock()),
+            mock.patch.object(nodes.config, "get_api_key", return_value=("sp_live_test", "file")),
+            mock.patch.object(nodes.config, "get_base_url", return_value=base_url),
+            self.assertRaises(SpicyApiError) as caught,
+        ):
+            await chat_cls.execute(
+                model="deepseek/v4.1-flash/chat",
+                prompt="describe this image",
+                system="",
+                max_tokens=100,
+                temperature=-1.0,
+                seed=0,
+                images={"image_0": "img"},
+            )
+
+        # Only the initial call and its same-key retry: never a third request under a fresh key.
+        self.assertEqual(len(chat_keys), 2)
+        self.assertEqual(len(set(chat_keys)), 1)
+        self.assertEqual(upload_tickets, 0)
+        self.assertEqual(caught.exception.status, 400)
+        self.assertTrue(caught.exception.maybe_accepted)
 
 
 if __name__ == "__main__":

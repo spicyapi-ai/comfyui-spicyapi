@@ -258,6 +258,59 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
             await resp.write(b'data: {"error":{"message":"stream aborted","code":50302}}\n\n')
             await resp.write_eof()
             return resp
+        if model == "chat/sse-truncated":
+            self.count("chat_truncated")
+            resp = web.StreamResponse(
+                status=200,
+                headers={"Content-Type": "text/event-stream", "X-Request-Id": "req_trunc"},
+            )
+            await resp.prepare(request)
+            payload = {
+                "id": "chatcmpl_trunc",
+                "choices": [{"index": 0, "delta": {"role": "assistant", "content": "Half a"}}],
+            }
+            await resp.write(f"data: {json.dumps(payload)}\n\n".encode())
+            await resp.write_eof()
+            return resp
+        if model == "chat/sse-malformed":
+            self.count("chat_malformed")
+            resp = web.StreamResponse(
+                status=200,
+                headers={"Content-Type": "text/event-stream", "X-Request-Id": "req_badjson"},
+            )
+            await resp.prepare(request)
+            await resp.write(b'data: {"id":"c1","choices":[{"index":0,"delta":{"content":"one "}}]}\n\n')
+            await resp.write(b"data: {broken-json\n\n")
+            await resp.write(
+                b'data: {"id":"c1","choices":[{"index":0,"delta":{"content":"three"},"finish_reason":"stop"}]}\n\n'
+            )
+            await resp.write(b"data: [DONE]\n\n")
+            await resp.write_eof()
+            return resp
+        if model == "chat/sse-empty-choices":
+            self.count("chat_empty_choices")
+            resp = web.StreamResponse(status=200, headers={"Content-Type": "text/event-stream"})
+            await resp.prepare(request)
+            await resp.write(b'data: {"id":"c_empty","choices":[]}\n\n')
+            await resp.write(b"data: [DONE]\n\n")
+            await resp.write_eof()
+            return resp
+        if model == "chat/sse-finish-without-done":
+            resp = web.StreamResponse(status=200, headers={"Content-Type": "text/event-stream"})
+            await resp.prepare(request)
+            payload = {
+                "id": "c_fin",
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"role": "assistant", "content": "Complete"},
+                        "finish_reason": "stop",
+                    }
+                ],
+            }
+            await resp.write(f"data: {json.dumps(payload)}\n\n".encode())
+            await resp.write_eof()
+            return resp
         return web.json_response({"error": {"message": "unknown model"}}, status=404)
 
     async def test_retries_a_503_then_succeeds(self):
@@ -402,6 +455,285 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(mid_caught.exception.code, 50302)
         self.assertEqual(self.calls["chat_mid_err"], 1)
+
+    async def test_chat_completion_rejects_truncated_empty_and_malformed_sse_without_retry(self):
+        with self.assertRaises(SpicyApiError) as trunc_caught:
+            await self.client.chat_completion(
+                {"model": "chat/sse-truncated", "messages": [{"role": "user", "content": "hi"}]},
+                idempotency_key="chat-trunc",
+            )
+        self.assertTrue(trunc_caught.exception.maybe_accepted)
+        self.assertEqual(trunc_caught.exception.request_id, "req_trunc")
+        self.assertIn("billed", str(trunc_caught.exception))
+        self.assertEqual(self.calls["chat_truncated"], 1)
+
+        with self.assertRaises(SpicyApiError) as bad_caught:
+            await self.client.chat_completion(
+                {"model": "chat/sse-malformed", "messages": [{"role": "user", "content": "hi"}]},
+                idempotency_key="chat-malformed",
+            )
+        self.assertTrue(bad_caught.exception.maybe_accepted)
+        self.assertEqual(bad_caught.exception.request_id, "req_badjson")
+        self.assertIn("billed", str(bad_caught.exception))
+        self.assertEqual(self.calls["chat_malformed"], 1)
+
+        with self.assertRaises(SpicyApiError) as empty_caught:
+            await self.client.chat_completion(
+                {"model": "chat/sse-empty-choices", "messages": [{"role": "user", "content": "hi"}]},
+                idempotency_key="chat-empty",
+            )
+        self.assertTrue(empty_caught.exception.maybe_accepted)
+        self.assertIn("billed", str(empty_caught.exception))
+        self.assertEqual(self.calls["chat_empty_choices"], 1)
+
+        # Every choice carrying finish_reason is complete even if the final [DONE] line is omitted.
+        answer = await self.client.chat_completion(
+            {"model": "chat/sse-finish-without-done", "messages": [{"role": "user", "content": "hi"}]},
+            idempotency_key="chat-fin-only",
+        )
+        self.assertEqual(answer["choices"][0]["message"]["content"], "Complete")
+        self.assertEqual(answer["choices"][0]["finish_reason"], "stop")
+
+    async def test_chat_completion_does_not_retry_midstream_disconnect_after_2xx_sse_headers(self):
+        seen_requests = 0
+
+        async def handle_raw(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            nonlocal seen_requests
+            seen_requests += 1
+            try:
+                head = await reader.readuntil(b"\r\n\r\n")
+                content_length = 0
+                for line in head.decode("latin1").split("\r\n")[1:]:
+                    if line.lower().startswith("content-length:"):
+                        content_length = int(line.split(":", 1)[1].strip())
+                if content_length:
+                    await reader.readexactly(content_length)
+                chunk = (
+                    b'data: {"id":"c_drop","choices":[{"index":0,'
+                    b'"delta":{"role":"assistant","content":"Part"}}]}\n\n'
+                )
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: text/event-stream\r\n"
+                    b"X-Request-Id: req_drop\r\n"
+                    b"Transfer-Encoding: chunked\r\n"
+                    b"\r\n"
+                    + f"{len(chunk):x}\r\n".encode("ascii")
+                    + chunk
+                    + b"\r\n"
+                )
+                await writer.drain()
+            finally:
+                # Close abruptly without sending the chunked terminator or [DONE].
+                writer.close()
+                await writer.wait_closed()
+
+        raw_server = await asyncio.start_server(handle_raw, "127.0.0.1", 0)
+        port = raw_server.sockets[0].getsockname()[1]
+        self.addAsyncCleanup(raw_server.wait_closed)
+        self.addCleanup(raw_server.close)
+
+        async with SpicyClient("sk-test", f"http://127.0.0.1:{port}", shared_session=False) as client:
+            with self.assertRaises(SpicyApiError) as caught:
+                await client.chat_completion(
+                    {"model": "chat/drop", "messages": [{"role": "user", "content": "hi"}]},
+                    idempotency_key="chat-drop-1",
+                )
+
+        self.assertEqual(seen_requests, 1)
+        self.assertTrue(caught.exception.maybe_accepted)
+        self.assertEqual(caught.exception.status, 200)
+        self.assertEqual(caught.exception.request_id, "req_drop")
+        self.assertIn("billed", str(caught.exception))
+
+    async def test_prior_network_failure_marks_subsequent_400_as_maybe_accepted(self):
+        attempts: dict[str, list[str]] = {"chat": [], "task": []}
+
+        async def handle_raw(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                head = await reader.readuntil(b"\r\n\r\n")
+                lines = head.decode("latin1").split("\r\n")
+                path = lines[0].split(" ")[1]
+                headers_map: dict[str, str] = {}
+                for line in lines[1:]:
+                    if ":" in line:
+                        k, v = line.split(":", 1)
+                        headers_map[k.strip().lower()] = v.strip()
+                length = int(headers_map.get("content-length", "0"))
+                if length:
+                    await reader.readexactly(length)
+                key = headers_map.get("idempotency-key", "")
+
+                if path == "/v1/chat/completions":
+                    attempts["chat"].append(key)
+                    if len(attempts["chat"]) == 1:
+                        return  # Drop TCP connection before any HTTP response.
+                    body = json.dumps(
+                        {"error": {"code": "invalid_request", "message": "idempotency key already used"}}
+                    ).encode()
+                else:
+                    attempts["task"].append(key)
+                    if len(attempts["task"]) == 1:
+                        return  # Drop TCP connection before any HTTP response.
+                    body = json.dumps(
+                        {"code": 400, "msg": "idempotency key already used", "request_id": "req_dup"}
+                    ).encode()
+
+                writer.write(
+                    b"HTTP/1.1 400 Bad Request\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"Connection: close\r\n"
+                    + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+                    + body
+                )
+                await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        raw_server = await asyncio.start_server(handle_raw, "127.0.0.1", 0)
+        port = raw_server.sockets[0].getsockname()[1]
+        self.addAsyncCleanup(raw_server.wait_closed)
+        self.addCleanup(raw_server.close)
+
+        with mock.patch("spicyapi_nodes.client.interruptible_sleep", new=mock.AsyncMock()):
+            async with SpicyClient("sk-test", f"http://127.0.0.1:{port}", shared_session=False) as client:
+                with self.assertRaises(SpicyApiError) as chat_err:
+                    await client.chat_completion(
+                        {"model": "chat/test", "messages": [{"role": "user", "content": "hi"}]},
+                        idempotency_key="idem-chat-1",
+                    )
+                with self.assertRaises(SpicyApiError) as task_err:
+                    await client.create_task("m/x/y", {"prompt": "hi"}, idempotency_key="idem-task-1")
+
+        self.assertEqual(attempts["chat"], ["idem-chat-1", "idem-chat-1"])
+        self.assertEqual(chat_err.exception.status, 400)
+        self.assertTrue(chat_err.exception.maybe_accepted)
+
+        self.assertEqual(attempts["task"], ["idem-task-1", "idem-task-1"])
+        self.assertEqual(task_err.exception.status, 400)
+        self.assertTrue(task_err.exception.maybe_accepted)
+
+    async def test_upload_file_retries_put_once_on_dead_keepalive_connection(self):
+        put_attempts = 0
+        received_bodies: list[bytes] = []
+        mode = "dead_on_reuse"
+
+        async def handle_storage(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            nonlocal put_attempts
+            try:
+                while True:
+                    try:
+                        head = await reader.readuntil(b"\r\n\r\n")
+                    except (asyncio.IncompleteReadError, ConnectionError):
+                        break
+                    put_attempts += 1
+                    lines = head.decode("latin1").split("\r\n")
+                    headers_map: dict[str, str] = {}
+                    for line in lines[1:]:
+                        if ":" in line:
+                            k, v = line.split(":", 1)
+                            headers_map[k.strip().lower()] = v.strip()
+                    length = int(headers_map.get("content-length", "0"))
+
+                    if mode == "dead_on_reuse" and put_attempts == 2:
+                        # Drop the reused keep-alive connection mid-upload before sending any HTTP status.
+                        await reader.read(min(64, length))
+                        break
+                    if mode == "http_500":
+                        if length:
+                            await reader.readexactly(length)
+                        writer.write(
+                            b"HTTP/1.1 500 Internal Server Error\r\n"
+                            b"Content-Length: 0\r\n"
+                            b"Connection: close\r\n\r\n"
+                        )
+                        await writer.drain()
+                        break
+
+                    body = await reader.readexactly(length) if length else b""
+                    received_bodies.append(body)
+                    writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+                    await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        storage_server = await asyncio.start_server(handle_storage, "127.0.0.1", 0)
+        storage_port = storage_server.sockets[0].getsockname()[1]
+        self.addAsyncCleanup(storage_server.wait_closed)
+        self.addCleanup(storage_server.close)
+
+        storage_url = f"http://127.0.0.1:{storage_port}/storage/object"
+        payload_1 = b"warmup-payload"
+        payload_2 = b"reopened-stream-file-" * 120
+        with tempfile.NamedTemporaryFile(delete=False) as h1, tempfile.NamedTemporaryFile(delete=False) as h2:
+            h1.write(payload_1)
+            h2.write(payload_2)
+            path_1 = Path(h1.name)
+            path_2 = Path(h2.name)
+        self.addCleanup(lambda: path_1.unlink(missing_ok=True))
+        self.addCleanup(lambda: path_2.unlink(missing_ok=True))
+
+        ticket_calls = 0
+
+        async def fake_ticket(size: int, content_type: str) -> dict:
+            nonlocal ticket_calls
+            ticket_calls += 1
+            return {
+                "fileId": f"fil_{ticket_calls}",
+                "uploadUrl": storage_url,
+                "method": "PUT",
+                "headers": {"Content-Type": content_type, "X-Signed": "yes"},
+                "maxBytes": 4096,
+            }
+
+        async with SpicyClient("sk-test", self.base, shared_session=False) as client:
+            with (
+                mock.patch.object(client, "_request_upload_ticket", side_effect=fake_ticket),
+                mock.patch.object(client_mod, "UPLOAD_CHUNK_BYTES", 128),
+            ):
+                # Warm up the keep-alive socket to storage_server.
+                uri1 = await client.upload_file(path_1, "application/octet-stream")
+                self.assertEqual(uri1, "spicy://f/fil_1")
+                self.assertEqual(ticket_calls, 1)
+                self.assertEqual(put_attempts, 1)
+
+                # Second upload reuses the socket, hits ServerDisconnectedError/ClientOSError,
+                # reopens path_2 from byte 0, and retries PUT once against the same signed URL.
+                uri2 = await client.upload_file(path_2, "application/octet-stream")
+                self.assertEqual(uri2, "spicy://f/fil_2")
+                self.assertEqual(ticket_calls, 2)
+                self.assertEqual(put_attempts, 3)
+                self.assertEqual(received_bodies[-1], payload_2)
+
+                # HTTP 500 must NOT be retried.
+                mode = "http_500"
+                before_500 = put_attempts
+                with self.assertRaises(SpicyApiError) as err_500:
+                    await client.upload_file(path_1, "application/octet-stream")
+                self.assertEqual(err_500.exception.status, 500)
+                self.assertEqual(put_attempts, before_500 + 1)
+
+                # Timeouts must NOT be retried.
+                timeout_calls = 0
+
+                class _TimeoutCtx:
+                    async def __aenter__(self):
+                        nonlocal timeout_calls
+                        timeout_calls += 1
+                        raise asyncio.TimeoutError("put timed out")
+
+                    async def __aexit__(self, *exc):
+                        return False
+
+                session = client._session_or_new()
+                with (
+                    mock.patch.object(session, "request", return_value=_TimeoutCtx()),
+                    self.assertRaises(SpicyApiError),
+                ):
+                    await client.upload_file(path_1, "application/octet-stream")
+                self.assertEqual(timeout_calls, 1)
 
     async def test_chat_completion_respects_http_date_retry_after_with_positive_jitter(self):
         sleeps: list[float] = []

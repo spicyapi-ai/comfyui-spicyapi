@@ -43,15 +43,30 @@ class CatalogCacheAndParallelFetchTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(patcher.stop)
         self.addCleanup(self.home.cleanup)
         os.environ.pop(catalog.ENV_CATALOG_TTL, None)
+        os.environ.pop(config.ENV_BASE_URL, None)
 
-    def _write_disk_cache(self, fetched_at: int, items: list[dict]) -> Path:
+    def _write_disk_cache(
+        self,
+        fetched_at: int,
+        items: list[dict],
+        *,
+        scope: str | None = None,
+        include_scope: bool = True,
+    ) -> Path:
         path = Path(self.home.name) / "catalog-cache.json"
-        path.write_text(json.dumps({"fetchedAt": fetched_at, "items": items}), encoding="utf-8")
+        payload: dict = {"fetchedAt": fetched_at, "items": items}
+        if include_scope:
+            if scope is None:
+                api_key, _ = config.get_api_key()
+                scope = catalog.cache_scope(config.get_base_url(), api_key)
+            payload["scope"] = scope
+        path.write_text(json.dumps(payload), encoding="utf-8")
         return path
 
     async def test_fresh_disk_cache_returns_without_calling_live_api(self):
         now = int(time.time())
-        self._write_disk_cache(now - 60, [SAMPLE_MODEL])
+        scope = catalog.cache_scope(config.get_base_url(), "sk-test-catalog")
+        self._write_disk_cache(now - 60, [SAMPLE_MODEL], scope=scope)
 
         with mock.patch.object(catalog, "fetch_live", new=mock.AsyncMock()) as live_mock:
             items, source, fetched_at = await catalog.load()
@@ -75,6 +90,92 @@ class CatalogCacheAndParallelFetchTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(fetched_at)
         saved = json.loads((Path(self.home.name) / "catalog-cache.json").read_text(encoding="utf-8"))
         self.assertEqual(saved["items"], refreshed)
+        self.assertEqual(saved["scope"], catalog.cache_scope(config.get_base_url(), "sk-test-catalog"))
+
+    async def test_switching_api_key_does_not_reuse_previous_account_cache(self):
+        items_a = [{**SAMPLE_MODEL, "startingPrice": "0.010"}]
+        items_b = [{**SAMPLE_MODEL, "startingPrice": "0.200"}]
+
+        with mock.patch.dict(os.environ, {config.ENV_API_KEY: "sk-account-a"}):
+            catalog.write_cache(items_a)
+            with mock.patch.object(catalog, "fetch_live", new=mock.AsyncMock()) as live_a:
+                loaded_a, source_a, _ = await catalog.load()
+            live_a.assert_not_called()
+            self.assertEqual(source_a, "cache")
+            self.assertEqual(loaded_a[0]["startingPrice"], "0.010")
+
+        with mock.patch.dict(os.environ, {config.ENV_API_KEY: "sk-account-b"}):
+            with mock.patch.object(catalog, "fetch_live", new=mock.AsyncMock(return_value=items_b)) as live_b:
+                loaded_b, source_b, _ = await catalog.load()
+            live_b.assert_awaited_once_with("sk-account-b")
+            self.assertEqual(source_b, "live")
+            self.assertEqual(loaded_b[0]["startingPrice"], "0.200")
+            saved = json.loads((Path(self.home.name) / "catalog-cache.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["scope"], catalog.cache_scope(config.get_base_url(), "sk-account-b"))
+
+    async def test_switching_base_url_does_not_reuse_previous_endpoint_cache(self):
+        items_a = [{**SAMPLE_MODEL, "startingPrice": "0.010"}]
+        items_b = [{**SAMPLE_MODEL, "startingPrice": "0.250"}]
+
+        with mock.patch.dict(
+            os.environ,
+            {config.ENV_API_KEY: "sk-same-key", config.ENV_BASE_URL: "https://api-a.example"},
+        ):
+            catalog.write_cache(items_a)
+
+        # Trailing slash normalises to the same base URL scope.
+        with mock.patch.dict(
+            os.environ,
+            {config.ENV_API_KEY: "sk-same-key", config.ENV_BASE_URL: "https://api-a.example/"},
+        ):
+            with mock.patch.object(catalog, "fetch_live", new=mock.AsyncMock()) as live_same:
+                loaded_same, source_same, _ = await catalog.load()
+            live_same.assert_not_called()
+            self.assertEqual(source_same, "cache")
+            self.assertEqual(loaded_same[0]["startingPrice"], "0.010")
+
+        with mock.patch.dict(
+            os.environ,
+            {config.ENV_API_KEY: "sk-same-key", config.ENV_BASE_URL: "https://api-b.example"},
+        ):
+            with mock.patch.object(catalog, "fetch_live", new=mock.AsyncMock(return_value=items_b)) as live_b:
+                loaded_b, source_b, _ = await catalog.load()
+            live_b.assert_awaited_once_with("sk-same-key")
+            self.assertEqual(source_b, "live")
+            self.assertEqual(loaded_b[0]["startingPrice"], "0.250")
+            saved = json.loads((Path(self.home.name) / "catalog-cache.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["scope"], catalog.cache_scope("https://api-b.example", "sk-same-key"))
+
+    async def test_legacy_unscoped_cache_refreshes_live_and_preserves_offline_and_keyless_fallback(self):
+        now = int(time.time())
+        self._write_disk_cache(now - 30, [SAMPLE_MODEL], include_scope=False)
+        refreshed = [{**SAMPLE_MODEL, "displayName": "Scoped Fresh"}]
+
+        # Offline fallback with an API key still returns the saved disk cache.
+        with mock.patch.object(catalog, "fetch_live", new=mock.AsyncMock(side_effect=RuntimeError("offline"))) as live:
+            items, source, _ = await catalog.load()
+        live.assert_awaited_once_with("sk-test-catalog")
+        self.assertEqual(source, "cache")
+        self.assertEqual(items, [SAMPLE_MODEL])
+
+        # Keyless startup still reuses the disk cache without calling live API.
+        with (
+            mock.patch.dict(os.environ, {config.ENV_API_KEY: ""}),
+            mock.patch.object(catalog, "fetch_live", new=mock.AsyncMock()) as live_keyless,
+        ):
+            items, source, _ = await catalog.load()
+        live_keyless.assert_not_called()
+        self.assertEqual(source, "cache")
+        self.assertEqual(items, [SAMPLE_MODEL])
+
+        # With an API key and live reachable, an unscoped cache is refreshed and stamped with scope.
+        with mock.patch.object(catalog, "fetch_live", new=mock.AsyncMock(return_value=refreshed)) as live_ok:
+            items, source, _ = await catalog.load()
+        live_ok.assert_awaited_once_with("sk-test-catalog")
+        self.assertEqual(source, "live")
+        self.assertEqual(items, refreshed)
+        saved = json.loads((Path(self.home.name) / "catalog-cache.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["scope"], catalog.cache_scope(config.get_base_url(), "sk-test-catalog"))
 
     async def test_zero_ttl_env_forces_live_refresh(self):
         self._write_disk_cache(int(time.time()), [SAMPLE_MODEL])
