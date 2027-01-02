@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+- A run that was submitted is no longer paid for twice when its result does not arrive. After a lost
+  connection, a cancelled wait, a failed download or a file that could not be read, running the same
+  node again used to create and charge a second task. It now goes back to the first one: a known task
+  is collected without a new quote or upload, and an unanswered submission is sent again unchanged
+  under its idempotency key. Applies to model nodes and **SpicyAPI Workflow Run**, until ComfyUI is
+  restarted. Change an input such as the seed to start a new run.
+- Errors say what they mean for the charge: they name the task or workflow, or the idempotency key,
+  and whether running the node again costs anything. **SpicyAPI Chat** says when an answer may have
+  been charged; it cannot be fetched again.
+- A cached upload is sent again under a new key only after SpicyAPI itself refused the request. An
+  HTTP 400 from a proxy in between no longer leads to a second task.
+- A task whose result has expired or was deleted is reported as such.
+- Clear advice for insufficient balance, spending limits, model, IP and region restrictions, and age
+  confirmation, in chat as well. A refused download link is no longer described as a key problem.
+- The first start with a key waits at most five seconds for the live model list. If it takes longer,
+  ComfyUI starts with the bundled list, and the live one is saved for the next start.
+- Publishing stops when the bundled model list is more than a week old.
+
 ## 0.1.7
 
 - Automatically invalidate and re-upload cached reference images, videos, and audio when SpicyAPI

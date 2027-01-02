@@ -177,6 +177,71 @@ class CatalogCacheAndParallelFetchTest(unittest.IsolatedAsyncioTestCase):
         saved = json.loads((Path(self.home.name) / "catalog-cache.json").read_text(encoding="utf-8"))
         self.assertEqual(saved["scope"], catalog.cache_scope(config.get_base_url(), "sk-test-catalog"))
 
+    async def test_first_start_uses_the_live_list_when_it_comes_soon(self):
+        with mock.patch.object(catalog, "fetch_live", new=mock.AsyncMock(return_value=[SAMPLE_MODEL])):
+            items, source, fetched_at = await catalog.load()
+        self.assertEqual((items, source), ([SAMPLE_MODEL], "live"))
+        self.assertAlmostEqual(fetched_at, time.time(), delta=5)
+        self.assertEqual((await catalog.load())[1], "cache")
+
+    async def test_first_start_does_not_wait_for_a_slow_api_and_keeps_its_answer_for_the_next(self):
+        answer = asyncio.Event()
+
+        async def slow(api_key):
+            await answer.wait()
+            return [SAMPLE_MODEL]
+
+        with (
+            mock.patch.object(catalog, "fetch_live", new=slow),
+            mock.patch.object(catalog, "FIRST_START_WAIT_SECONDS", 0.01),
+        ):
+            with self.assertLogs("spicyapi", "WARNING") as logs:
+                items, source, _ = await catalog.load()
+            self.assertEqual(source, "snapshot")
+            self.assertGreater(len(items), 1)
+            self.assertIn("slow to load", logs.output[0])
+
+            (background,) = catalog._background
+            answer.set()
+            await background
+            await asyncio.sleep(0)
+        self.assertEqual(len(catalog._background), 0)
+        self.assertEqual((await catalog.load())[:2], ([SAMPLE_MODEL], "cache"))
+
+    async def test_first_start_falls_back_when_the_api_fails_soon_or_late(self):
+        with (
+            mock.patch.object(catalog, "fetch_live", new=mock.AsyncMock(side_effect=RuntimeError("offline"))),
+            self.assertLogs("spicyapi", "WARNING"),
+        ):
+            self.assertEqual((await catalog.load())[1], "snapshot")
+
+        async def fails_late(api_key):
+            await asyncio.sleep(0.05)
+            raise RuntimeError("offline")
+
+        with (
+            mock.patch.object(catalog, "fetch_live", new=fails_late),
+            mock.patch.object(catalog, "FIRST_START_WAIT_SECONDS", 0.01),
+            self.assertLogs("spicyapi", "WARNING") as logs,
+        ):
+            self.assertEqual((await catalog.load())[1], "snapshot")
+            await asyncio.wait(set(catalog._background))
+            await asyncio.sleep(0)
+        self.assertIn("in the background (offline)", logs.output[-1])
+
+    async def test_a_refresh_and_a_start_with_a_saved_list_wait_for_the_answer(self):
+        async def slow(api_key):
+            await asyncio.sleep(0.05)
+            return [SAMPLE_MODEL]
+
+        with (
+            mock.patch.object(catalog, "fetch_live", new=slow),
+            mock.patch.object(catalog, "FIRST_START_WAIT_SECONDS", 0.01),
+        ):
+            self.assertEqual((await catalog.load(force_refresh=True))[1], "live")
+            self._write_disk_cache(0, [SAMPLE_MODEL])
+            self.assertEqual((await catalog.load())[1], "live")
+
     async def test_zero_ttl_env_forces_live_refresh(self):
         self._write_disk_cache(int(time.time()), [SAMPLE_MODEL])
         refreshed = [{**SAMPLE_MODEL, "displayName": "Fresh Live"}]

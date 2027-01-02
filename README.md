@@ -162,8 +162,12 @@ Every node with its model ID and starting price: [MODELS.md](MODELS.md).
 - **Your key stays out of shared files.** It is stored in the ComfyUI user folder
   (`user/spicyapi/config.json`, readable by your account only), never in a workflow or the
   metadata of a saved image. On a server, set `SPICY_API_KEY` instead.
+- **A failed delivery is not paid for twice.** When a run ends in an error after it was submitted
+  (a lost connection, an expired download link, a full disk), queue the same graph again: the node
+  goes back to the task it already has. See [below](#what-if-a-run-fails-after-it-was-submitted).
 - **Cancelling stops the wait, not the job.** A cancelled run keeps going on SpicyAPI, is charged
-  if it succeeds, and its result is in your console for up to 14 days.
+  if it succeeds, and its result is in your console for up to 14 days. Queue the same graph again to
+  collect it.
 
 ## FAQ
 
@@ -186,6 +190,20 @@ Each model has its own rate, shown on the node and on its page at
 second of output, speech per character, per second or per request. A run is quoted before it starts, and the
 node prints the final charge when it finishes. Failed runs are not charged unless a model's page
 says otherwise.
+
+### What if a run fails after it was submitted?
+
+Queue the same graph again without changing the node:
+
+1. The error names the task, or the idempotency key when no answer came back.
+2. The node finds that run by its inputs and API key, and collects the result. Nothing is quoted,
+   uploaded or charged a second time.
+3. To pay for a new result instead, change an input, such as the seed.
+
+This works until ComfyUI is restarted, and within 24 hours when it is not known whether the task was
+created; after that, look for the task in the [console logs](https://spicyapi.ai/console/logs)
+first. Runs that failed on SpicyAPI are over, and the next run is a new one. A **SpicyAPI Chat**
+answer cannot be fetched again: asking again is a new request, charged on its own.
 
 ### Is my API key safe when I share a workflow or an image?
 
@@ -222,6 +240,11 @@ Settings.
 | You see | What to do |
 | --- | --- |
 | `No SpicyAPI key is set` | Add the key in Settings > SpicyAPI, or set `SPICY_API_KEY`. |
+| `Run the node again ... to collect its result` | The run is paid for or may be. Queue the same graph again; do not change the node. |
+| `40201` insufficient balance | Add funds in the [console](https://spicyapi.ai/console/billing). |
+| `40202` spending limit reached | Raise the limit of the key or its workspace, or wait for it to reset. Adding funds does not help. |
+| `40301`, `40302` or `403` | Check the key's allowed models, IP allowlist and permissions in the [console](https://spicyapi.ai/console/keys). |
+| `40309` age not confirmed | Confirm in your SpicyAPI account that you are at least 18 years old. |
 | `40310` email not verified | Open the verification link from your sign-up email. |
 | `40004` no deployment serves this combination | Change the option named in the message. |
 | An error ending in `request_id ...` | Send that id to support; it identifies the request exactly. |
@@ -241,6 +264,7 @@ Settings.
 python -m unittest discover -s tests -t .
 python scripts/update_snapshot.py   # needs SPICY_API_KEY; refreshes the bundled model list
 python scripts/render_docs.py       # rewrites the model lists in README.md and MODELS.md
+python scripts/check_snapshot_age.py  # what publishing checks: the list is at most a week old
 ```
 
 ## License

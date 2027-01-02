@@ -1,9 +1,13 @@
 """Refresh data/catalog-snapshot.json from the live API.
 
-The snapshot only matters before a user has set a key: once one is set, the node list is fetched
-live at every ComfyUI start. Run it before a release:
+The snapshot matters before a user has set a key, and when the first start with a key cannot reach
+the API in time; after that the node list comes from the live API or its cache. Run it before a
+release, then render the docs from it:
 
     SPICY_API_KEY=sk-... python scripts/update_snapshot.py
+    python scripts/render_docs.py
+
+Publishing stops when the snapshot is more than a week old (scripts/check_snapshot_age.py).
 """
 
 from __future__ import annotations

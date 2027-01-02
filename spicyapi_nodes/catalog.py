@@ -8,6 +8,10 @@ ComfyUI defines node types once, at startup, so the catalogue is resolved then, 
 3. a stale on-disk cache from the last successful live fetch;
 4. the snapshot shipped with this package, so the nodes exist before a key is set.
 
+The first start with a key has no cache to fall back on, only the snapshot, which is as old as this
+release. It waits a few seconds for the live list; if that takes longer, the list is still saved in
+the background for the next start.
+
 A model added to SpicyAPI shows up on restart once the cache TTL elapses (or immediately after
 re-saving the API key in Settings), with no update to this package.
 """
@@ -32,6 +36,10 @@ log = logging.getLogger("spicyapi")
 SNAPSHOT_PATH = Path(__file__).resolve().parent.parent / "data" / "catalog-snapshot.json"
 DEFAULT_CACHE_TTL_SECONDS = 3600
 ENV_CATALOG_TTL = "SPICYAPI_CATALOG_TTL"
+FIRST_START_WAIT_SECONDS = 5.0
+
+# Keeps fetches that outlive the wait above from being garbage collected.
+_background: set[asyncio.Task[Any]] = set()
 
 # Only what the nodes use; the full catalogue entry carries much more.
 KEPT_FIELDS = (
@@ -178,6 +186,37 @@ async def fetch_live(api_key: str) -> list[dict[str, Any]]:
     return slim(items_result, public)
 
 
+async def _fetch_and_cache(api_key: str, scope: str | None) -> list[dict[str, Any]]:
+    items = await fetch_live(api_key)
+    if items:
+        try:
+            write_cache(items, scope=scope)
+        except OSError as error:
+            log.warning("SpicyAPI: could not write the catalogue cache: %s", error)
+    return items
+
+
+def _background_done(task: asyncio.Task[Any]) -> None:
+    _background.discard(task)
+    if not task.cancelled() and task.exception() is not None:
+        log.warning("SpicyAPI: could not load the live model list in the background (%s)", task.exception())
+
+
+async def _first_fetch(api_key: str, scope: str | None) -> list[dict[str, Any]]:
+    """The live list if it arrives soon; otherwise nothing now, and a cache for the next start."""
+    task = asyncio.ensure_future(_fetch_and_cache(api_key, scope))
+    done, _ = await asyncio.wait({task}, timeout=FIRST_START_WAIT_SECONDS)
+    if done:
+        return task.result()
+    _background.add(task)
+    task.add_done_callback(_background_done)
+    log.warning(
+        "SpicyAPI: the live model list is slow to load; starting with the one shipped with this version. "
+        "Restart ComfyUI later to pick up the live list."
+    )
+    return []
+
+
 async def load(
     *,
     allow_live: bool = True,
@@ -192,14 +231,10 @@ async def load(
 
     if api_key and allow_live:
         try:
-            items = await fetch_live(api_key)
+            fetch = _first_fetch if cached is None and not force_refresh else _fetch_and_cache
+            items = await fetch(api_key, expected_scope)
             if items:
-                fetched_at = int(time.time())
-                try:
-                    write_cache(items, scope=expected_scope)
-                except OSError as error:
-                    log.warning("SpicyAPI: could not write the catalogue cache: %s", error)
-                return items, "live", fetched_at
+                return items, "live", int(time.time())
         except Exception as error:
             log.warning("SpicyAPI: could not load the live model list, using a saved copy (%s)", error)
 
