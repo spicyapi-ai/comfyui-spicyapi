@@ -164,7 +164,9 @@ Every node with its model ID and starting price: [MODELS.md](MODELS.md).
   metadata of a saved image. On a server, set `SPICY_API_KEY` instead.
 - **A failed delivery is not paid for twice.** When a run ends in an error after it was submitted
   (a lost connection, an expired download link, a full disk), queue the same graph again: the node
-  goes back to the task it already has. See [below](#what-if-a-run-fails-after-it-was-submitted).
+  goes back to the task it already has. With the seed on `randomize`, queueing again is a new run
+  instead. See [below](#what-if-a-run-fails-after-it-was-submitted) for how it works and the one
+  exception.
 - **Cancelling stops the wait, not the job.** A cancelled run keeps going on SpicyAPI, is charged
   if it succeeds, and its result is in your console for up to 14 days. Queue the same graph again to
   collect it.
@@ -193,12 +195,18 @@ says otherwise.
 
 ### What if a run fails after it was submitted?
 
-Queue the same graph again without changing the node:
+Queue the same graph again without changing the node. If its seed is set to `randomize`, queueing
+again is a new, paid run: to collect the earlier one, first set the seed back to the value it had in
+that run and **control after generate** to `fixed`.
 
 1. The error names the task, or the idempotency key when no answer came back.
 2. The node finds that run by its inputs and API key, and collects the result. Nothing is quoted,
    uploaded or charged a second time.
 3. To pay for a new result instead, change an input, such as the seed.
+
+**SpicyAPI Workflow Run** has one exception: when its error names only an idempotency key and no
+workflow ID, running it again usually gets the original run back, but a second charge cannot be ruled
+out. Wait a little and check the [console logs](https://spicyapi.ai/console/logs) before you do.
 
 This works until ComfyUI is restarted, and within 24 hours when it is not known whether the task was
 created; after that, look for the task in the [console logs](https://spicyapi.ai/console/logs)

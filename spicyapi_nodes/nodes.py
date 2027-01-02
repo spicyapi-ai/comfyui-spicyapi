@@ -650,6 +650,15 @@ def _unclear_note(run: PendingRun, error: BaseException | None = None) -> str:
             f"The idempotency key of this run ({run.key}) is already in use, so the {run.kind} may exist and may have "
             f"been charged. Look for it in the console logs ({CONSOLE_LOGS}) before paying again. {NEW_RUN_HINT}"
         )
+    if run.kind == "workflow":
+        # Its first step is created before the run is recorded under the key, so a resend that falls in
+        # between finds nothing and starts another one.
+        return (
+            f"It is not known whether this workflow was created (idempotency key {run.key}). Wait a little and look "
+            f"for it in the console logs ({CONSOLE_LOGS}), then run the node again unchanged, within 24 hours and "
+            "before restarting ComfyUI. That sends the same key and usually gets the original run back, but a second "
+            f"charge cannot be ruled out. {NEW_RUN_HINT}"
+        )
     return (
         f"It is not known whether this {run.kind} was created (idempotency key {run.key}). Run the node again "
         "unchanged, within 24 hours and before restarting ComfyUI: it asks for the same run under the same key, "
@@ -669,6 +678,35 @@ def _is_key_conflict(error: BaseException | None) -> bool:
         and error.code != 40901
         and not error.maybe_accepted
         and error.retry_after is None
+    )
+
+
+def _is_settled_answer(error: BaseException) -> bool:
+    """SpicyAPI's own 400 or 404: asking the same thing again gets the same answer.
+
+    File storage also answers 404, for a link that is used up, but without a code of SpicyAPI's.
+    """
+    return (
+        isinstance(error, SpicyApiError)
+        and error.status in (400, 404)
+        and error.code is not None
+        and not error.maybe_accepted
+    )
+
+
+def _look_first(run: PendingRun) -> tuple[str, str]:
+    """What to say when a run that may be paid for cannot be got any further by running it again."""
+    name = f"{run.kind} {run.created_id}" if run.created_id else f"idempotency key {run.key}"
+    lead = (
+        f"Look for {name} in the console logs ({CONSOLE_LOGS}) first, then decide whether to pay for a new {run.kind} "
+        "by changing an input such as the seed."
+    )
+    known = "" if run.created_id else f"It is not known whether an earlier attempt created this {run.kind}. "
+    safe = run.created_id or run.kind == "task"
+    charge = "is not charged twice" if safe else "usually gets the original run back"
+    return lead, (
+        f"{known}Running the node again unchanged, before restarting ComfyUI, {charge}, but it may keep ending like "
+        "this."
     )
 
 
@@ -710,7 +748,7 @@ async def _claim_pending(
             maybe_accepted=True,
             idempotency_key=run.key,
         )
-    log.info("SpicyAPI: going back to %s from an earlier attempt instead of paying again", run.describe())
+    log.info("SpicyAPI: going back to %s from an earlier attempt", run.describe())
     return run
 
 
@@ -750,7 +788,10 @@ def _until_delivered(run: PendingRun) -> Iterator[None]:
             _pending_runs.forget(run)
             raise
         _pending_runs.release(run)
-        if run.created_id:
+        lead = ""
+        if _is_settled_answer(error):
+            lead, note = _look_first(run)
+        elif run.created_id:
             note = _created_note(run)
         elif run.unclear:
             note = _unclear_note(run, error)
@@ -760,9 +801,9 @@ def _until_delivered(run: PendingRun) -> Iterator[None]:
             log.warning("SpicyAPI: stopped before the result arrived. %s", note)
             _show(run.node_id, _stopped_line(run))
             raise
-        log.warning("SpicyAPI: %s", note)
+        log.warning("SpicyAPI: %s", f"{lead} {note}".strip())
         if isinstance(error, SpicyApiError):
-            error.note = note
+            error.lead, error.note = lead, note
             setattr(error, f"{run.kind}_id", run.created_id)
             raise
         if not run.succeeded:
@@ -779,7 +820,8 @@ def _until_delivered(run: PendingRun) -> Iterator[None]:
 
 def _stopped_line(run: PendingRun) -> str:
     if not run.created_id:
-        return f"Stopped. The {run.kind} may have been submitted; run again unchanged to collect it."
+        then = "run again" if run.kind == "task" else "check the console logs, then run again"
+        return f"Stopped. The {run.kind} may have been submitted; {then} unchanged to collect it."
     fate = "was charged" if run.succeeded else "keeps running on SpicyAPI"
     return f"Stopped waiting. {run.kind.capitalize()} {run.created_id} {fate}; run again to collect it."
 
@@ -1386,20 +1428,24 @@ async def _ask(client: SpicyClient, body: dict[str, Any], node_id: str | None) -
     bring the text back. So there is nothing to remember here, only something to tell.
     """
     key = str(uuid.uuid4())
-    note = (
-        f"The answer may have been charged (idempotency key {key}); the console logs ({CONSOLE_LOGS}) tell. It cannot "
-        "be fetched again: running the node again is a new request, charged on its own."
-    )
+
+    def note(task_id: str = "") -> str:
+        name = f"task {task_id}, idempotency key {key}" if task_id else f"idempotency key {key}"
+        return (
+            f"The answer may have been charged ({name}); the console logs ({CONSOLE_LOGS}) tell. It cannot be fetched "
+            "again: running the node again is a new request, charged on its own."
+        )
+
     try:
         return await client.chat_completion(body, idempotency_key=key)
     except SpicyApiError as error:
         error.idempotency_key = key
         if error.maybe_accepted:
-            error.note = note
+            error.note = note(error.task_id)
         raise
     except BaseException as error:
         if _is_interrupt(error) and key in getattr(client, "open_keys", ()):
-            log.warning("SpicyAPI: stopped while waiting for a chat answer. %s", note)
+            log.warning("SpicyAPI: stopped while waiting for a chat answer. %s", note())
             _show(node_id, "Stopped. The answer may have been charged; asking again is a new request.")
         raise
 

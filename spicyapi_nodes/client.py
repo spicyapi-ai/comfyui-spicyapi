@@ -180,7 +180,8 @@ class SpicyApiError(RuntimeError):
     ``maybe_accepted`` is True when it is unknown whether the request was carried out: no answer
     came, or the answer was not SpicyAPI's own refusal. ``reason`` is the machine-readable reason of
     a refusal. ``task_id`` or ``workflow_id`` names what was created, and ``idempotency_key`` is the
-    key it was sent under. ``note`` says what the failure means for the run that it ended.
+    key it was sent under. ``note`` says what the failure means for the run that it ended, and
+    ``lead`` what to do before anything else; it comes first in the text.
     """
 
     def __init__(
@@ -209,6 +210,7 @@ class SpicyApiError(RuntimeError):
         self.workflow_id = workflow_id
         self.idempotency_key = idempotency_key
         self.note = note
+        self.lead = ""
 
     @property
     def recovery(self) -> str:
@@ -227,7 +229,7 @@ class SpicyApiError(RuntimeError):
         if self.request_id:
             parts.append(f"(request_id {self.request_id})")
         # A message may end without a full stop; what follows it is a new sentence.
-        text = parts[0]
+        text = f"{self.lead} SpicyAPI answered: {parts[0]}" if self.lead else parts[0]
         for part in parts[1:]:
             text += f"{'' if part.startswith('(') or text.endswith(('.', '!', '?')) else '.'} {part}"
         return text
@@ -1285,12 +1287,12 @@ class SpicyClient:
         }
         payload = json.dumps(req_body, separators=(",", ":")).encode()
         unclear = False
+        created: dict[str, str] = {}
         for attempt in range(MAX_RETRIES + 1):
             if self.interrupt_check is not None:
                 self.interrupt_check()
             self.open_keys.add(idempotency_key)
             stream_started = False
-            created: dict[str, str] = {}
             stream_status = 0
             stream_request_id = ""
             try:
@@ -1304,7 +1306,7 @@ class SpicyClient:
                     retry_after = _parse_retry_after(response.headers.get("Retry-After"))
                     header_request_id = str(response.headers.get("X-Request-Id") or "")
                     content_type = (response.headers.get("Content-Type") or "").lower()
-                    created = _created_ids(status, response.headers)
+                    created = _created_ids(status, response.headers) or created
 
                     if 200 <= status < 300 and "text/event-stream" in content_type:
                         stream_started = True
@@ -1341,6 +1343,7 @@ class SpicyClient:
                     f"network request to SpicyAPI failed: {error!r}",
                     maybe_accepted=unclear,
                     idempotency_key=idempotency_key,
+                    **created,
                 ) from error
 
             try:
@@ -1376,13 +1379,15 @@ class SpicyClient:
             if resend_helps and attempt < MAX_RETRIES:
                 await interruptible_sleep(_retry_delay(attempt, retry_after), self.interrupt_check)
                 continue
-            raise _chat_error_from_body(
+            err = _chat_error_from_body(
                 parsed_dict,
                 status=status,
                 fallback_request_id=header_request_id,
                 retry_after=retry_after,
                 maybe_accepted=unclear,
             )
+            err.task_id = created.get("task_id", "")
+            raise err
         raise AssertionError("retry loop exited unexpectedly")
 
 

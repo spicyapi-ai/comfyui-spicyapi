@@ -7,10 +7,14 @@
   node again used to create and charge a second task. It now goes back to the first one: a known task
   is collected without a new quote or upload, and an unanswered submission is sent again unchanged
   under its idempotency key. Applies to model nodes and **SpicyAPI Workflow Run**, until ComfyUI is
-  restarted. Change an input such as the seed to start a new run.
+  restarted. Change an input such as the seed to start a new run. For a workflow whose submission was
+  never answered, running it again usually gets the original run back, but a second charge cannot be
+  ruled out; the error says to check the console logs first.
 - Errors say what they mean for the charge: they name the task or workflow, or the idempotency key,
   and whether running the node again costs anything. **SpicyAPI Chat** says when an answer may have
-  been charged; it cannot be fetched again.
+  been charged, and names the task when it is known; it cannot be fetched again. When running the
+  node again would only bring the same answer, the error starts with looking the run up in the
+  console logs.
 - A cached upload is sent again under a new key only after SpicyAPI itself refused the request. An
   HTTP 400 from a proxy in between no longer leads to a second task.
 - A task whose result has expired or was deleted is reported as such.

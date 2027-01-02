@@ -100,10 +100,10 @@ class Backend:
         if "Idempotency-Key" in request.headers:
             self.creates.append((request.headers["Idempotency-Key"], body))
         after, fault = self.faults[route].pop(0) if self.faults.get(route) else (False, None)
-        if fault is not None and not after:
-            return fault(request)
-        answer = getattr(self, route)(request, body)
-        return fault(request) if fault is not None else answer
+        answer = getattr(self, route)(request, body) if fault is None or after else None
+        if fault is not None:
+            answer = fault(request)
+        return await answer if asyncio.iscoroutine(answer) else answer
 
     def quote(self, request, body):
         return envelope({"estimatedCost": self.price, "maxCharge": self.price, "quoteId": f"quote-{self.price}"})
@@ -304,6 +304,58 @@ class PaidRecoveryTest(unittest.IsolatedAsyncioTestCase):
         await self.image(rerun=1)
         self.assertEqual(len({key for key, _ in self.api.creates}), 2)
         self.assert_paid(1)
+
+    async def test_a_run_that_keeps_being_refused_says_to_look_it_up_first(self):
+        for run, route, lost in ((self.image, "create", 4), (self.workflow, "run", 4)):
+            for code in (400, 40004):
+                with self.subTest(route=route, code=code):
+                    before = len(self.api.tasks)
+                    self.api.creates.clear()
+                    self.api.fail(route, *[drop] * lost)
+                    first = await self.failing(run())
+                    self.assertTrue(str(first).startswith("network request"))
+                    self.api.fail(route, *[refusal(400, code)] * 3)
+                    for _ in range(3):
+                        error = await self.failing(run())
+                        self.assert_look_up_first(error, f"idempotency key {first.idempotency_key}")
+                        self.assertIn("not known whether", str(error))
+                        self.assertEqual(len(self.nodes._pending_runs), 1)
+                    self.assertEqual(len(self.api.tasks), before)
+                    await run()
+                    self.assertEqual(len(self.api.tasks) - before, 1)
+                    self.assert_same_submission()
+
+    async def test_a_task_that_is_not_found_says_to_look_it_up_first(self):
+        for run, route, name in ((self.image, "record", "task job"), (self.workflow, "workflow", "workflow wfr")):
+            with self.subTest(route):
+                before = len(self.api.tasks)
+                self.api.fail(route, *[refusal(404)] * 3)
+                for _ in range(3):
+                    error = await self.failing(run())
+                    self.assert_look_up_first(error, f"{name}_{before + 1}")
+                    self.assertEqual(len(self.nodes._pending_runs), 1)
+                await run()
+                self.assertEqual(len(self.api.tasks) - before, 1)
+
+    def assert_look_up_first(self, error, name):
+        text = str(error)
+        logs = "the console logs (https://spicyapi.ai/console/logs)"
+        self.assertTrue(text.startswith(f"Look for {name} in {logs} first"), text)
+        self.assertIn("changing an input such as the seed", text)
+        self.assertIn("SpicyAPI answered: refused", text)
+        self.assertNotIn("Run the node again", text)
+
+    async def test_a_404_that_is_not_about_the_task_still_says_to_run_again(self):
+        # File storage has lost the link, or a proxy does not know the address.
+        for route, answer in (("asset", page(404)), ("record", page(404))):
+            with self.subTest(route):
+                before = len(self.api.tasks)
+                self.api.fail(route, answer)
+                error = await self.failing(self.image())
+                self.assertNotIn("Look for", str(error))
+                self.assertIn("to collect its result without paying again", str(error))
+                await self.image()
+                self.assertEqual(len(self.api.tasks) - before, 1)
 
     async def test_a_run_that_was_turned_away_goes_on_under_its_key(self):
         for code in (429, 42901):
@@ -647,6 +699,33 @@ class PaidRecoveryTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.api.count("ticket"), uploads)
                 self.assert_paid(number)
 
+    async def test_an_unanswered_workflow_does_not_promise_a_single_charge(self):
+        self.api.fail("run", *[drop] * 4, refusal(400), after=True)
+        unanswered = await self.failing(self.workflow())
+        for text in ("Wait a little", "console logs", "usually gets the original run back", "cannot be ruled out"):
+            self.assertIn(text, str(unanswered))
+        refused = await self.failing(self.workflow())
+        self.assertIn("usually gets the original run back", str(refused))
+        for error in (unanswered, refused):
+            self.assertIn(error.idempotency_key, str(error))
+            self.assertNotIn("not charged twice", str(error))
+            self.assertNotIn("without paying again", str(error))
+
+        # With its ID known there is nothing to send again, and a task is created together with its key.
+        self.api.fail("workflow", refusal(401))
+        self.assertIn("without paying again", str(await self.failing(self.workflow())))
+        self.api.fail("create", *[drop] * 4, after=True)
+        self.assertIn("not charged twice", str(await self.failing(self.image())))
+
+    async def test_cancelling_an_unanswered_workflow_points_to_the_logs(self):
+        self.api.fail("run", drop, after=True)
+        self.cancel_when = lambda: self.api.count("run") == 1
+        with self.assertLogs("spicyapi", "WARNING") as logs, self.assertRaises(InterruptProcessingException):
+            await self.workflow()
+        self.assertIn("check the console logs", self.shown[-1])
+        self.assertIn("usually gets the original run back", logs.output[-1])
+        self.assertNotIn("not charged twice", logs.output[-1])
+
     async def test_a_cancelled_workflow_is_collected_and_a_failed_one_is_over(self):
         self.api.state = "running"
         self.cancel_when = lambda: self.api.count("workflow") == 1
@@ -700,6 +779,50 @@ class PaidRecoveryTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("may have been charged", str(caught.exception))
         self.assertIn("charged on its own", str(caught.exception))
         self.assertNotIn("without paying again", str(caught.exception))
+
+    async def test_a_broken_chat_answer_names_its_task(self):
+        named = {"X-Spicy-Task-Id": "job_chat"}
+
+        def garbled(request):
+            return web.Response(text='{"choi', content_type="application/json", headers=named)
+
+        def unfinished(request):
+            text = 'data: {"choices":[{"index":0,"delta":{"content":"Par"}}]}\n\n'
+            return web.Response(text=text, content_type="text/event-stream", headers=named)
+
+        def cut_off(content_type):
+            async def answer(request):
+                response = web.StreamResponse(headers={**named, "Content-Type": content_type})
+                await response.prepare(request)
+                await response.write(b'data: {"choices":[{"index":0,"delta":{"content":"Par"}}]}\n\n')
+                await asyncio.sleep(0.01)
+                request.transport.close()
+                return response
+
+            return answer
+
+        for name, answers in {
+            "garbled body": [garbled],
+            "stream without an end": [unfinished],
+            "stream cut off": [cut_off("text/event-stream")],
+            "body cut off, then no answer": [cut_off("application/json"), *[drop] * 3],
+        }.items():
+            with self.subTest(name):
+                self.api.fail("chat", *answers)
+                with self.assertRaises(SpicyApiError) as caught:
+                    await self.ask()
+                self.assertFalse(self.api.faults["chat"])
+                error = caught.exception
+                self.assertEqual(error.task_id, "job_chat")
+                self.assertIn(f"(task job_chat, idempotency key {error.idempotency_key})", str(error))
+
+    async def test_a_task_id_on_a_refused_chat_request_is_not_believed(self):
+        error = {"message": "refused", "type": "insufficient_quota", "code": "insufficient_balance"}
+        headers = {"X-Spicy-Task-Id": "job_other"}
+        self.api.fail("chat", lambda request: web.json_response({"error": error}, status=402, headers=headers))
+        with self.assertRaises(SpicyApiError) as caught:
+            await self.ask()
+        self.assertEqual(caught.exception.task_id, "")
 
     async def test_a_refused_chat_request_was_not_charged(self):
         def compat(status, kind, code):
