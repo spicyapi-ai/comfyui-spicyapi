@@ -651,8 +651,8 @@ def _unclear_note(run: PendingRun, error: BaseException | None = None) -> str:
             f"been charged. Look for it in the console logs ({CONSOLE_LOGS}) before paying again. {NEW_RUN_HINT}"
         )
     if run.kind == "workflow":
-        # Its first step is created before the run is recorded under the key, so a resend that falls in
-        # between finds nothing and starts another one.
+        # For a workflow the key is a weaker guard than for a task: a resend can start another run while
+        # the first request is still in progress, or when that one broke off.
         return (
             f"It is not known whether this workflow was created (idempotency key {run.key}). Wait a little and look "
             f"for it in the console logs ({CONSOLE_LOGS}), then run the node again unchanged, within 24 hours and "
