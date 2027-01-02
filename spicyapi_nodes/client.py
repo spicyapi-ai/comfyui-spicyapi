@@ -51,14 +51,35 @@ MAX_RETRIES = 3
 TERMINAL_STATES = frozenset({"succeeded", "failed", "canceled", "expired"})
 ACTIVE_STATES = frozenset({"queued", "running"})
 
+CONSOLE_KEYS = "https://spicyapi.ai/console/keys"
+CONSOLE_LOGS = "https://spicyapi.ai/console/logs"
+CONSOLE_BILLING = "https://spicyapi.ai/console/billing"
+
 # What to do about a business code. Branch on the code, never on the message: messages follow
-# the account's API error language, codes never change.
+# the account's API error language, codes never change. 402 and 403 are never retried: nothing
+# about them changes until somebody acts on them.
 RECOVERY_BY_CODE: Mapping[int, str] = {
+    403: (
+        "This API key lacks the permission for this request, or the account cannot call the API right now. "
+        f"Check both at {CONSOLE_KEYS}; adding funds does not help."
+    ),
     40003: "The uploaded file did not match its upload ticket. Run the node again to re-upload it.",
     40004: (
         "No deployment serves this parameter combination. Change the parameter named in the "
         "message, or pick another model."
     ),
+    40201: f"Add funds at {CONSOLE_BILLING}, then run the node again.",
+    40202: (
+        "A spending limit on this API key or its workspace has been reached. Raise it in the console, or wait "
+        "until a daily or monthly limit resets; adding funds does not help."
+    ),
+    40301: f"Allow this model on the key at {CONSOLE_KEYS}, or use another key.",
+    40302: (
+        "This machine's IP address is not on the API key's allowlist. Change the allowlist at "
+        f"{CONSOLE_KEYS}, or use another key."
+    ),
+    40303: "SpicyAPI does not serve the region this request came from. Another key or model does not change that.",
+    40309: "Confirm in your SpicyAPI account that you are at least 18 years old, then run the node again.",
     40310: (
         "Your SpicyAPI account has not verified its email address yet. Open the verification "
         "link sent at sign-up, then run the node again."
@@ -67,6 +88,32 @@ RECOVERY_BY_CODE: Mapping[int, str] = {
     50301: "This model has no usable deployment right now. Try again later or pick another model.",
     50302: "The generation failed upstream and was refunded. Run the node again.",
 }
+
+# The error codes of the OpenAI-compatible surface, with the numeric code that means the same. A code
+# that is not listed here is the specific reason of a refusal, such as ``minor_safety``.
+COMPAT_CODES: Mapping[str, int | None] = {
+    "insufficient_balance": 40201,
+    "spend_cap_exceeded": 40202,
+    "model_not_allowed": 40301,
+    "ip_not_allowed": 40302,
+    "region_blocked": 40303,
+    "price_changed": 40901,
+    "concurrency_limit_exceeded": 42901,
+    "unsupported_parameter": 40004,
+    "file_content_mismatch": 40003,
+    "upstream_failed": 50302,
+    "invalid_api_key": None,
+    "invalid_request": None,
+    "not_found": None,
+    "conflict": None,
+    "payload_too_large": None,
+    "rate_limit_exceeded": None,
+    "model_unavailable": None,
+    "internal_error": None,
+}
+
+# File storage answers for itself: its 403 is about a signed link, not about the API key.
+STORAGE_REFUSED = ". The file storage refused the signed link, which is short-lived; your API key is fine"
 
 InterruptCheck = Callable[[], None]
 
@@ -128,7 +175,13 @@ async def close_shared_session(loop: asyncio.AbstractEventLoop | None = None) ->
 
 
 class SpicyApiError(RuntimeError):
-    """An HTTP, envelope or network failure, with the fields support asks for."""
+    """An HTTP, envelope or network failure, with the fields support asks for.
+
+    ``maybe_accepted`` is True when it is unknown whether the request was carried out: no answer
+    came, or the answer was not SpicyAPI's own refusal. ``reason`` is the machine-readable reason of
+    a refusal. ``task_id`` or ``workflow_id`` names what was created, and ``idempotency_key`` is the
+    key it was sent under. ``note`` says what the failure means for the run that it ended.
+    """
 
     def __init__(
         self,
@@ -139,6 +192,11 @@ class SpicyApiError(RuntimeError):
         request_id: str = "",
         retry_after: float | None = None,
         maybe_accepted: bool = False,
+        reason: str = "",
+        task_id: str = "",
+        workflow_id: str = "",
+        idempotency_key: str = "",
+        note: str = "",
     ) -> None:
         super().__init__(message)
         self.status = status
@@ -146,18 +204,37 @@ class SpicyApiError(RuntimeError):
         self.request_id = request_id
         self.retry_after = retry_after
         self.maybe_accepted = maybe_accepted
+        self.reason = reason
+        self.task_id = task_id
+        self.workflow_id = workflow_id
+        self.idempotency_key = idempotency_key
+        self.note = note
 
     @property
     def recovery(self) -> str:
+        if self.code == 403 and self.reason:
+            return ""  # the message names a more specific reason than a missing permission
         return RECOVERY_BY_CODE.get(self.code or 0, "")
 
     def __str__(self) -> str:
         parts = [super().__str__()]
         if self.recovery:
             parts.append(self.recovery)
+        if self.note:
+            parts.append(self.note)
+        if self.reason:
+            parts.append(f"(reason {self.reason})")
         if self.request_id:
             parts.append(f"(request_id {self.request_id})")
-        return " ".join(parts)
+        # A message may end without a full stop; what follows it is a new sentence.
+        text = parts[0]
+        for part in parts[1:]:
+            text += f"{'' if part.startswith('(') or text.endswith(('.', '!', '?')) else '.'} {part}"
+        return text
+
+
+class SpicyNotDelivered(SpicyApiError, ValueError):
+    """The task succeeded, and was charged, but its result could not be read or saved here."""
 
 
 class SpicyTaskFailed(RuntimeError):
@@ -165,6 +242,9 @@ class SpicyTaskFailed(RuntimeError):
 
     def __init__(self, task: Mapping[str, Any]) -> None:
         self.task = dict(task)
+        self.task_id = str(task.get("taskId") or "")
+        self.reason = str(task.get("errorReason") or "")
+        self.idempotency_key = ""
         state = task.get("state")
         code = task.get("errorCode") or state
         message = task.get("errorMessage") or f"the task ended as {state}"
@@ -173,7 +253,8 @@ class SpicyTaskFailed(RuntimeError):
             hint = (
                 " The model declined this request. Unless the model page says refusals are billed, nothing was charged."
             )
-        super().__init__(f"{code}: {message}{hint} (task {task.get('taskId')})")
+        reason = f" (reason {self.reason})" if self.reason else ""
+        super().__init__(f"{code}: {message}{hint}{reason} (task {task.get('taskId')})")
 
 
 class SpicyWorkflowFailed(RuntimeError):
@@ -181,6 +262,8 @@ class SpicyWorkflowFailed(RuntimeError):
 
     def __init__(self, workflow: Mapping[str, Any]) -> None:
         self.workflow = dict(workflow)
+        self.workflow_id = str(workflow.get("workflowId") or "")
+        self.idempotency_key = ""
         state = workflow.get("state")
         code = workflow.get("errorCode") or state
         message = workflow.get("errorMessage") or f"the workflow ended as {state}"
@@ -246,7 +329,54 @@ def _extract_error_code(parsed: Mapping[str, Any]) -> int | None:
             return raw
         if isinstance(raw, str) and raw.isdigit():
             return int(raw)
+        if isinstance(raw, str) and raw in COMPAT_CODES:
+            return COMPAT_CODES[raw]
     return None
+
+
+def _is_envelope(parsed: Any) -> bool:
+    """Whether an error body is SpicyAPI's own envelope. A ``code`` alone is not enough: a proxy in
+    between may answer ``{"code": 400, "message": "Bad Request"}`` without passing anything on."""
+    if not isinstance(parsed, dict) or isinstance(parsed.get("code"), bool) or not isinstance(parsed.get("code"), int):
+        return False
+    return all(isinstance(parsed.get(name), str) and parsed[name] for name in ("msg", "request_id"))
+
+
+def _is_compat_error(parsed: Any) -> bool:
+    """The same for the OpenAI-compatible surface, which always names a type and a code."""
+    error = parsed.get("error") if isinstance(parsed, dict) else None
+    return isinstance(error, dict) and all(error.get(name) for name in ("message", "type", "code"))
+
+
+def _is_refusal(status: int, code: int | None, retry_after: float | None) -> bool:
+    """Whether SpicyAPI's own answer settles the attempt it answers: nothing was created by it.
+
+    50301 found no deployment to run on, and 50302 ended with a refund. Any other 5xx, and a 408,
+    can also be an answer that got lost after the work was done. A 409 with Retry-After says that an
+    earlier request under the same key is still being worked on, so its task may be about to exist.
+    """
+    if status == 409 and retry_after is not None:
+        return False
+    return (400 <= status < 500 and status != 408) or code in (50301, 50302)
+
+
+def _created_ids(status: int, headers: Mapping[str, str]) -> dict[str, str]:
+    """The task or workflow that an accepted request created, which its headers name as well.
+
+    Only a 2xx answer is believed: others can carry the ID of a task that was refused or refunded.
+    """
+    if not 200 <= status < 300:
+        return {}
+    location = urllib.parse.urlsplit(headers.get("Location") or "")
+    task_id = (urllib.parse.parse_qs(location.query).get("taskId") or [""])[0] or headers.get("X-Spicy-Task-Id") or ""
+    _, found, workflow_id = location.path.partition("/workflows/")
+    ids = {"task_id": task_id, "workflow_id": urllib.parse.unquote(workflow_id) if found else ""}
+    return {name: value for name, value in ids.items() if value}
+
+
+def _reason(data: Any) -> str:
+    reason = data.get("reason") if isinstance(data, Mapping) else None
+    return reason if isinstance(reason, str) else ""
 
 
 def _chat_error_from_body(
@@ -259,6 +389,8 @@ def _chat_error_from_body(
 ) -> SpicyApiError:
     error = parsed.get("error") if isinstance(parsed, Mapping) else None
     code = _extract_error_code(parsed)
+    raw_code = error.get("code") if isinstance(error, Mapping) else None
+    reason = raw_code if code is None and isinstance(raw_code, str) and raw_code not in COMPAT_CODES else ""
     message = None
     if isinstance(error, Mapping):
         raw_message = error.get("message")
@@ -276,6 +408,7 @@ def _chat_error_from_body(
         request_id=request_id,
         retry_after=retry_after,
         maybe_accepted=maybe_accepted,
+        reason=reason,
     )
 
 
@@ -362,7 +495,7 @@ async def _read_chat_sse(
                 chunk,
                 status=err_status,
                 fallback_request_id=fallback_request_id,
-                maybe_accepted=True,
+                maybe_accepted=_extract_error_code(chunk) not in NON_RETRYABLE_CODES,
             )
 
         seen_chunk = True
@@ -581,6 +714,9 @@ class SpicyClient:
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
         self.interrupt_check = interrupt_check
+        # Idempotency keys that were sent and not refused. Something may exist under each of them,
+        # which is what a cancelled run has to know: cancelling interrupts a request anywhere.
+        self.open_keys: set[str] = set()
         self._custom_session = session
         self._use_shared_session = session is None and shared_session
         self._owned_session: aiohttp.ClientSession | None = None
@@ -622,7 +758,11 @@ class SpicyClient:
         retryable: bool = True,
         authenticated: bool = True,
     ) -> Any:
-        """Call an endpoint that answers with the ``{code, msg, data, request_id}`` envelope."""
+        """Call an endpoint that answers with the ``{code, msg, data, request_id}`` envelope.
+
+        An error says with ``maybe_accepted`` whether any of the attempts may have been carried out.
+        One unclear attempt is enough: a refusal that follows it says nothing about the earlier one.
+        """
         session = self._session_or_new()
         request_headers = dict(self._auth_headers() if authenticated else {"Accept": "application/json"})
         request_headers.update(headers or {})
@@ -631,10 +771,14 @@ class SpicyClient:
             payload = json.dumps(body, separators=(",", ":")).encode()
             request_headers["Content-Type"] = "application/json"
 
-        had_network_failure = False
+        unclear = False
+        created: dict[str, str] = {}
+        idempotency_key = request_headers.get("Idempotency-Key", "")
         for attempt in range(MAX_RETRIES + 1):
             if self.interrupt_check is not None:
                 self.interrupt_check()
+            if idempotency_key:
+                self.open_keys.add(idempotency_key)
             try:
                 async with session.request(
                     method,
@@ -645,20 +789,27 @@ class SpicyClient:
                 ) as response:
                     status = response.status
                     retry_after = _parse_retry_after(response.headers.get("Retry-After"))
+                    created = _created_ids(status, response.headers) or created
                     raw = await _read_capped(response, MAX_JSON_BYTES)
             except (aiohttp.ClientError, asyncio.TimeoutError) as error:
-                had_network_failure = True
+                # Without a connection nothing was sent.
+                unclear = unclear or not isinstance(error, aiohttp.ClientConnectorError)
+                if not unclear:
+                    self.open_keys.discard(idempotency_key)
                 if retryable and attempt < MAX_RETRIES:
                     await interruptible_sleep(_retry_delay(attempt, None), self.interrupt_check)
                     continue
                 raise SpicyApiError(
                     f"network request to SpicyAPI failed: {error!r}",
-                    maybe_accepted=True,
+                    maybe_accepted=unclear,
+                    idempotency_key=idempotency_key,
+                    **created,
                 ) from error
 
             try:
                 envelope = json.loads(raw)
             except (ValueError, UnicodeDecodeError) as error:
+                unclear = True
                 if retryable and attempt < MAX_RETRIES and status in RETRYABLE_HTTP:
                     await interruptible_sleep(_retry_delay(attempt, retry_after), self.interrupt_check)
                     continue
@@ -667,12 +818,17 @@ class SpicyClient:
                     "firewall between ComfyUI and api.spicyapi.ai may be intercepting the request",
                     status=status,
                     retry_after=retry_after,
-                    maybe_accepted=had_network_failure,
+                    maybe_accepted=True,
+                    idempotency_key=idempotency_key,
+                    **created,
                 ) from error
 
             envelope = envelope if isinstance(envelope, dict) else {}
             code = envelope.get("code")
             failed = not 200 <= status < 300 or code != 200
+            unclear = unclear or (failed and not (_is_envelope(envelope) and _is_refusal(status, code, retry_after)))
+            if failed and not unclear:
+                self.open_keys.discard(idempotency_key)
             resend_helps = code not in NON_RETRYABLE_CODES and (status in RETRYABLE_HTTP or code in RETRYABLE_CODES)
             if failed and retryable and resend_helps and attempt < MAX_RETRIES:
                 await interruptible_sleep(_retry_delay(attempt, retry_after), self.interrupt_check)
@@ -685,13 +841,18 @@ class SpicyClient:
                     code=code if isinstance(code, int) else None,
                     request_id=str(envelope.get("request_id") or ""),
                     retry_after=retry_after,
-                    maybe_accepted=had_network_failure,
+                    maybe_accepted=unclear,
+                    reason=_reason(envelope.get("data")),
+                    idempotency_key=idempotency_key,
+                    **created,
                 )
             if "data" not in envelope:
                 raise SpicyApiError(
                     "successful response omitted data",
                     status=status,
-                    maybe_accepted=had_network_failure,
+                    maybe_accepted=True,
+                    idempotency_key=idempotency_key,
+                    **created,
                 )
             return envelope["data"]
         raise AssertionError("retry loop exited unexpectedly")
@@ -741,7 +902,7 @@ class SpicyClient:
 
     async def get_task(self, task_id: str) -> dict[str, Any]:
         query = urllib.parse.urlencode({"taskId": task_id})
-        return await self.request("GET", f"/api/v1/jobs/recordInfo?{query}")
+        return _record(await self.request("GET", f"/api/v1/jobs/recordInfo?{query}"))
 
     async def wait_for_task(
         self,
@@ -813,7 +974,7 @@ class SpicyClient:
     async def get_workflow(self, workflow_id: str) -> dict[str, Any]:
         """Fetch workflow progress and advance ready multi-step stages on the server."""
         encoded = urllib.parse.quote(workflow_id, safe="")
-        return await self.request("GET", f"/api/v1/workflows/{encoded}")
+        return _record(await self.request("GET", f"/api/v1/workflows/{encoded}"))
 
     async def wait_for_workflow(
         self,
@@ -935,7 +1096,8 @@ class SpicyClient:
                     with contextlib.suppress(Exception):
                         await aclose()
         if not 200 <= status < 300:
-            raise SpicyApiError(f"uploading the file failed with HTTP {status}", status=status)
+            refused = STORAGE_REFUSED if 400 <= status < 500 else ""
+            raise SpicyApiError(f"uploading the file failed with HTTP {status}{refused}", status=status)
         file_id = urllib.parse.quote(str(ticket["fileId"]), safe="")
         committed = await self.request("POST", f"/api/v1/files/{file_id}/commit")
         uri = committed.get("uri") if isinstance(committed, dict) else None
@@ -1004,7 +1166,8 @@ class SpicyClient:
                         )
                     elif not 200 <= response.status < 300:
                         raise SpicyApiError(
-                            f"downloading the result failed with HTTP {response.status}",
+                            f"downloading the result failed with HTTP {response.status}"
+                            + (STORAGE_REFUSED if response.status < 500 else ""),
                             status=response.status,
                             retry_after=retry_after,
                         )
@@ -1049,7 +1212,8 @@ class SpicyClient:
                         )
                     elif not 200 <= response.status < 300:
                         raise SpicyApiError(
-                            f"downloading the result failed with HTTP {response.status}",
+                            f"downloading the result failed with HTTP {response.status}"
+                            + (STORAGE_REFUSED if response.status < 500 else ""),
                             status=response.status,
                             retry_after=retry_after,
                         )
@@ -1120,11 +1284,13 @@ class SpicyClient:
             "Idempotency-Key": idempotency_key,
         }
         payload = json.dumps(req_body, separators=(",", ":")).encode()
-        had_network_failure = False
+        unclear = False
         for attempt in range(MAX_RETRIES + 1):
             if self.interrupt_check is not None:
                 self.interrupt_check()
+            self.open_keys.add(idempotency_key)
             stream_started = False
+            created: dict[str, str] = {}
             stream_status = 0
             stream_request_id = ""
             try:
@@ -1138,16 +1304,21 @@ class SpicyClient:
                     retry_after = _parse_retry_after(response.headers.get("Retry-After"))
                     header_request_id = str(response.headers.get("X-Request-Id") or "")
                     content_type = (response.headers.get("Content-Type") or "").lower()
+                    created = _created_ids(status, response.headers)
 
                     if 200 <= status < 300 and "text/event-stream" in content_type:
                         stream_started = True
                         stream_status = status
                         stream_request_id = header_request_id
-                        return await _read_chat_sse(
-                            response,
-                            interrupt_check=self.interrupt_check,
-                            fallback_request_id=header_request_id,
-                        )
+                        try:
+                            return await _read_chat_sse(
+                                response,
+                                interrupt_check=self.interrupt_check,
+                                fallback_request_id=header_request_id,
+                            )
+                        except SpicyApiError as error:
+                            error.task_id = created.get("task_id", "")
+                            raise
 
                     raw = await _read_capped(response, MAX_JSON_BYTES)
             except (aiohttp.ClientError, asyncio.TimeoutError) as error:
@@ -1158,14 +1329,18 @@ class SpicyClient:
                         status=stream_status,
                         request_id=stream_request_id,
                         maybe_accepted=True,
+                        **created,
                     ) from error
-                had_network_failure = True
+                unclear = unclear or not isinstance(error, aiohttp.ClientConnectorError)
+                if not unclear:
+                    self.open_keys.discard(idempotency_key)
                 if attempt < MAX_RETRIES:
                     await interruptible_sleep(_retry_delay(attempt, None), self.interrupt_check)
                     continue
                 raise SpicyApiError(
                     f"network request to SpicyAPI failed: {error!r}",
-                    maybe_accepted=True,
+                    maybe_accepted=unclear,
+                    idempotency_key=idempotency_key,
                 ) from error
 
             try:
@@ -1182,8 +1357,10 @@ class SpicyClient:
                         status=status,
                         fallback_request_id=header_request_id,
                         retry_after=retry_after,
-                        maybe_accepted=had_network_failure,
+                        maybe_accepted=unclear
+                        or not _is_refusal(status, _extract_error_code(parsed_dict), retry_after),
                     )
+                    err.task_id = created.get("task_id", "")
                     if err.code not in NON_RETRYABLE_CODES and err.code in RETRYABLE_CODES and attempt < MAX_RETRIES:
                         await interruptible_sleep(_retry_delay(attempt, retry_after), self.interrupt_check)
                         continue
@@ -1191,10 +1368,12 @@ class SpicyClient:
                 return parsed_dict
 
             code = _extract_error_code(parsed_dict)
+            # Only SpicyAPI's own refusal proves that the request was not carried out.
+            unclear = unclear or not (_is_compat_error(parsed_dict) and _is_refusal(status, code, retry_after))
+            if not unclear:
+                self.open_keys.discard(idempotency_key)
             resend_helps = code not in NON_RETRYABLE_CODES and (status in RETRYABLE_HTTP or code in RETRYABLE_CODES)
             if resend_helps and attempt < MAX_RETRIES:
-                # An edge 408/5xx does not prove the origin dropped the request.
-                had_network_failure = had_network_failure or status == 408 or status >= 500
                 await interruptible_sleep(_retry_delay(attempt, retry_after), self.interrupt_check)
                 continue
             raise _chat_error_from_body(
@@ -1202,9 +1381,21 @@ class SpicyClient:
                 status=status,
                 fallback_request_id=header_request_id,
                 retry_after=retry_after,
-                maybe_accepted=had_network_failure or 200 <= status < 300,
+                maybe_accepted=unclear,
             )
         raise AssertionError("retry loop exited unexpectedly")
+
+
+def _record(data: Any) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        # Without a status: waiting goes on, as after any other poll that brought nothing.
+        raise SpicyApiError("SpicyAPI answered without a record")
+    return data
+
+
+def output_removed(task: Mapping[str, Any]) -> bool:
+    """Whether the stored output is gone: it expired, or the account deleted it."""
+    return task.get("contentState") in ("expired", "purged")
 
 
 def _has_pending_assets(task: Mapping[str, Any]) -> bool:

@@ -13,7 +13,7 @@ import re
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Iterator
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -22,11 +22,14 @@ from comfy_api.latest import io
 
 from . import config, media
 from .client import (
+    CONSOLE_LOGS,
     SpicyApiError,
     SpicyClient,
+    SpicyNotDelivered,
     SpicyTaskFailed,
     SpicyWorkflowFailed,
     output_assets,
+    output_removed,
     output_text,
 )
 from .fields import (
@@ -46,6 +49,7 @@ from .fields import (
     widget_to_value,
 )
 from .pricing import badge_for, describe_price, format_usd
+from .runs import PendingRun, RunMemory, UploadedFile, digest
 from .workflows import (
     WORKFLOW_ASPECT_RATIOS,
     WORKFLOW_AUDIO_OPTIONS,
@@ -67,6 +71,7 @@ NO_KEY_MESSAGE = (
     "https://spicyapi.ai/console/keys, or set the SPICY_API_KEY environment variable, then run "
     "the workflow again."
 )
+NOTHING_CHARGED = "Nothing was charged."
 UPLOAD_CACHE_SECONDS = 12 * 3600
 UPLOAD_CACHE_MAX_ENTRIES = 500
 UPLOAD_CONCURRENCY = 4
@@ -79,6 +84,9 @@ _UPLOAD_FIELD_KINDS = frozenset({"image", "images", "video", "videos", "audio", 
 # are kept for a day, so re-running a workflow with a different prompt does not send the same
 # picture again.
 _upload_cache: OrderedDict[tuple[str, str], tuple[str, float]] = OrderedDict()
+
+# Runs that were or may have been paid for and whose result has not been handed to ComfyUI yet.
+_pending_runs = RunMemory()
 
 
 def _interrupt_check() -> None:
@@ -146,47 +154,52 @@ def _upload_account_scope(client: SpicyClient) -> str:
 
 
 async def _upload(
-    client: SpicyClient,
+    client: SpicyClient | None,
     data: bytes,
     content_type: str,
     *,
     reused_cache: set[tuple[str, str]] | None = None,
 ) -> str:
-    account = _upload_account_scope(client)
-    digest = await asyncio.to_thread(_sha256_bytes, data)
-    key = (account, digest)
+    """Upload ``data`` once per account. Without a client, only tell which content it is."""
+    sha256 = await asyncio.to_thread(_sha256_bytes, data)
+    content = f"{content_type}:{sha256}"
+    if client is None:
+        return UploadedFile(f"spicy://{content}", content)
+    key = (_upload_account_scope(client), sha256)
     cached = _cache_get_upload(key)
     if cached is not None:
         if reused_cache is not None:
             reused_cache.add(key)
-        return cached
+        return UploadedFile(cached, content)
     uri = await client.upload(data, content_type)
     _cache_put_upload(key, uri)
-    return uri
+    return UploadedFile(uri, content)
 
 
 async def _upload_file(
-    client: SpicyClient,
+    client: SpicyClient | None,
     path: str,
     content_type: str,
     *,
     reused_cache: set[tuple[str, str]] | None = None,
 ) -> str:
-    account = _upload_account_scope(client)
-    digest = await asyncio.to_thread(_sha256_file, path)
-    key = (account, digest)
+    sha256 = await asyncio.to_thread(_sha256_file, path)
+    content = f"{content_type}:{sha256}"
+    if client is None:
+        return UploadedFile(f"spicy://{content}", content)
+    key = (_upload_account_scope(client), sha256)
     cached = _cache_get_upload(key)
     if cached is not None:
         if reused_cache is not None:
             reused_cache.add(key)
-        return cached
+        return UploadedFile(cached, content)
     uri = await client.upload_file(path, content_type)
     _cache_put_upload(key, uri)
-    return uri
+    return UploadedFile(uri, content)
 
 
 async def _encode_and_upload(
-    client: SpicyClient,
+    client: SpicyClient | None,
     encoder: Callable[[Any], tuple[bytes, str]],
     item: Any,
     *,
@@ -274,7 +287,7 @@ def _socket_values(value: Any) -> list[Any]:
 
 
 async def _field_value(
-    client: SpicyClient,
+    client: SpicyClient | None,
     spec: FieldSpec,
     raw: Any,
     *,
@@ -597,17 +610,195 @@ def _audio_batch(clips: list[dict[str, Any]]) -> dict[str, Any]:
     return {"waveform": torch.stack(padded), "sample_rate": rate}
 
 
-async def _quote_within_limit(client: SpicyClient, model_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-    """Quote the run and stop, before anything is charged, if it could exceed the user's limit."""
-    quote = await client.quote(model_id, payload)
+def _worst_case(quote: dict[str, Any]) -> Decimal | None:
+    return _money(quote.get("maxCharge")) or _money(quote.get("estimatedCost"))
+
+
+def _check_limit(worst: Decimal | None, consequence: str = NOTHING_CHARGED) -> None:
     ceiling = config.get_max_cost_per_run()
-    worst = _money(quote.get("maxCharge")) or _money(quote.get("estimatedCost"))
     if ceiling is not None and worst is not None and worst > ceiling:
         raise ValueError(
             f"This run could cost up to {format_usd(worst)}, above your limit of "
-            f"{format_usd(ceiling)} per run (Settings > SpicyAPI). Nothing was charged."
+            f"{format_usd(ceiling)} per run (Settings > SpicyAPI). {consequence}"
         )
+
+
+async def _quote_within_limit(
+    client: SpicyClient, model_id: str, payload: dict[str, Any], consequence: str = NOTHING_CHARGED
+) -> dict[str, Any]:
+    """Quote the run and stop, before anything is charged, if it could exceed the user's limit."""
+    quote = await client.quote(model_id, payload)
+    _check_limit(_worst_case(quote), consequence)
     return quote
+
+
+# -- Undelivered runs ------------------------------------------------------
+
+PayloadBuilder = Callable[[SpicyClient | None, set[tuple[str, str]]], Awaitable[dict[str, Any]]]
+COLLECTED = "Collected from the earlier run, without a new charge.\n"
+NEW_RUN_HINT = "To pay for a new one instead, change an input such as the seed."
+
+
+def _is_interrupt(error: BaseException) -> bool:
+    return type(error).__name__ == "InterruptProcessingException"
+
+
+def _unclear_note(run: PendingRun, error: BaseException | None = None) -> str:
+    """For a run that may have been created without anybody hearing its ID."""
+    if _is_key_conflict(error):
+        return (
+            f"The idempotency key of this run ({run.key}) is already in use, so the {run.kind} may exist and may have "
+            f"been charged. Look for it in the console logs ({CONSOLE_LOGS}) before paying again. {NEW_RUN_HINT}"
+        )
+    return (
+        f"It is not known whether this {run.kind} was created (idempotency key {run.key}). Run the node again "
+        "unchanged, within 24 hours and before restarting ComfyUI: it asks for the same run under the same key, "
+        f"so it is not charged twice. {NEW_RUN_HINT}"
+    )
+
+
+def _is_key_conflict(error: BaseException | None) -> bool:
+    """A 409 that says another request holds the key of this run.
+
+    It is not about the price (40901), and it is not a request that is still at work, which comes with
+    Retry-After and is as unclear as an answer that never came.
+    """
+    return (
+        isinstance(error, SpicyApiError)
+        and error.status == 409
+        and error.code != 40901
+        and not error.maybe_accepted
+        and error.retry_after is None
+    )
+
+
+def _created_note(run: PendingRun) -> str:
+    """For a run whose ID is known and whose result is still to be collected."""
+    if run.succeeded:
+        fate = "succeeded and was charged"
+    else:
+        charge = "is charged if it succeeds" if run.kind == "task" else "is charged for each step it finishes"
+        fate = f"was created; it keeps running on SpicyAPI and {charge}"
+    return (
+        f"{run.kind.capitalize()} {run.created_id} {fate}. Run the node again with the same inputs and API key, "
+        f"before restarting ComfyUI, to collect its result without paying again. {NEW_RUN_HINT}"
+    )
+
+
+async def _claim_pending(
+    client: SpicyClient, group: str, rerun: Any, node_id: str | None, build_payload: PayloadBuilder
+) -> PendingRun | None:
+    """The undelivered run of exactly these inputs, if this process knows one.
+
+    The inputs are only read for this, not uploaded: an upload may be gone by now, and the run has to
+    be asked for with the input it was created from.
+    """
+    if not _pending_runs.has_unclaimed(group):
+        return None
+    run = _pending_runs.claim(digest(group, await build_payload(None, set()), rerun), node_id)
+    if run is None:
+        return None
+    if run.throttled:
+        _pending_runs.forget(run)  # nothing exists yet, so it starts over; only its key goes on
+        return run
+    if not run.created_id and run.key_expired:
+        _pending_runs.release(run)
+        raise SpicyApiError(
+            f"An earlier attempt at this run, {int(run.age_seconds // 3600)} hours ago, ended without an answer. "
+            f"The {run.kind} may exist and may have been charged, and its idempotency key {run.key} is too old to "
+            f"ask for it again. Look for it in the console logs ({CONSOLE_LOGS}). {NEW_RUN_HINT}",
+            maybe_accepted=True,
+            idempotency_key=run.key,
+        )
+    log.info("SpicyAPI: going back to %s from an earlier attempt instead of paying again", run.describe())
+    return run
+
+
+async def _submit(client: SpicyClient, run: PendingRun, request: Awaitable[dict[str, Any]]) -> None:
+    """Send ``request``, which creates ``run``, and note what is known about it afterwards."""
+    try:
+        created = await request
+    except SpicyApiError as error:
+        run.unclear = run.unclear or error.maybe_accepted or _is_key_conflict(error)
+        run.throttled = error.status == 429 and not run.unclear
+        run.created_id = getattr(error, f"{run.kind}_id", "")
+        if not run.created_id:
+            raise
+        log.warning("SpicyAPI: the answer was cut short, but it named %s; going on with it", run.describe())
+        return
+    except BaseException:
+        run.unclear = run.unclear or run.key in getattr(client, "open_keys", ())
+        raise
+    run.created_id = str(created.get(f"{run.kind}Id") or "") if isinstance(created, dict) else ""
+    if not run.created_id:
+        run.unclear = True
+        raise SpicyApiError(f"{run.kind} run started without returning a {run.kind}Id", maybe_accepted=True)
+
+
+@contextlib.contextmanager
+def _until_delivered(run: PendingRun) -> Iterator[None]:
+    """Keep ``run`` for the next attempt, unless it is delivered here or there is nothing to collect.
+
+    An error that leaves a paid run behind says so, and says how to get its result.
+    """
+    try:
+        yield
+    except BaseException as error:
+        if isinstance(error, (SpicyApiError, SpicyTaskFailed, SpicyWorkflowFailed)):
+            error.idempotency_key = run.key
+        if run.over or not (run.created_id or run.unclear or run.throttled):
+            _pending_runs.forget(run)
+            raise
+        _pending_runs.release(run)
+        if run.created_id:
+            note = _created_note(run)
+        elif run.unclear:
+            note = _unclear_note(run, error)
+        else:
+            note = f"{NOTHING_CHARGED} Run the node again in a moment; it goes on under idempotency key {run.key}."
+        if _is_interrupt(error) or not isinstance(error, Exception):
+            log.warning("SpicyAPI: stopped before the result arrived. %s", note)
+            _show(run.node_id, _stopped_line(run))
+            raise
+        log.warning("SpicyAPI: %s", note)
+        if isinstance(error, SpicyApiError):
+            error.note = note
+            setattr(error, f"{run.kind}_id", run.created_id)
+            raise
+        if not run.succeeded:
+            raise
+        # A full disk, a damaged download, a missing decoder: say what it means for the charge.
+        raise SpicyNotDelivered(
+            f"The result could not be read or saved here ({type(error).__name__}: {error})",
+            idempotency_key=run.key,
+            note=note,
+            **{f"{run.kind}_id": run.created_id},
+        ) from error
+    _pending_runs.forget(run)
+
+
+def _stopped_line(run: PendingRun) -> str:
+    if not run.created_id:
+        return f"Stopped. The {run.kind} may have been submitted; run again unchanged to collect it."
+    fate = "was charged" if run.succeeded else "keeps running on SpicyAPI"
+    return f"Stopped waiting. {run.kind.capitalize()} {run.created_id} {fate}; run again to collect it."
+
+
+def _check_finished(run: PendingRun, final: dict[str, Any]) -> None:
+    """Go on only with a run that succeeded and still has its output."""
+    name = f"{run.kind.capitalize()} {run.created_id}"
+    if final.get("state") != "succeeded":
+        run.over = True
+        _show(run.node_id, f"Failed: {final.get('errorCode') or final.get('state')}\n{name}")
+        raise SpicyTaskFailed(final) if run.kind == "task" else SpicyWorkflowFailed(final)
+    run.succeeded = True
+    if output_removed(final):
+        run.over = True
+        raise SpicyNotDelivered(
+            f"{name} succeeded and was charged, but its result has expired or was deleted, so it cannot be "
+            "collected any more. Running the node again is a new paid run.",
+            **{f"{run.kind}_id": run.created_id},
+        )
 
 
 async def run_model(
@@ -616,7 +807,13 @@ async def run_model(
     plan: OutputPlan,
     node_id: str | None,
     values: dict[str, Any],
+    *,
+    rerun: Any = None,
 ) -> list[Any]:
+    """Run one model and return the node's outputs.
+
+    ``rerun`` is not sent; another value makes it another run, to be paid for on its own.
+    """
     api_key, _ = config.get_api_key()
     if not api_key:
         raise ValueError(NO_KEY_MESSAGE)
@@ -625,7 +822,7 @@ async def run_model(
     async with SpicyClient(api_key, config.get_base_url(), interrupt_check=_interrupt_check) as client:
         _show(node_id, "Preparing inputs...")
 
-        async def build_payload(reused: set[tuple[str, str]]) -> dict[str, Any]:
+        async def build_payload(uploader: SpicyClient | None, reused: set[tuple[str, str]]) -> dict[str, Any]:
             # Validate cheap scalar/JSON fields before issuing any media uploads.
             resolved: dict[str, Any] = {}
             upload_specs: list[FieldSpec] = []
@@ -633,7 +830,7 @@ async def run_model(
                 if spec.kind in _UPLOAD_FIELD_KINDS:
                     upload_specs.append(spec)
                 else:
-                    value = await _field_value(client, spec, values.get(spec.name), reused_cache=reused)
+                    value = await _field_value(uploader, spec, values.get(spec.name), reused_cache=reused)
                     if value is not OMIT:
                         resolved[spec.name] = value
             if upload_specs:
@@ -641,7 +838,7 @@ async def run_model(
                 uploaded = await asyncio.gather(
                     *(
                         _field_value(
-                            client,
+                            uploader,
                             spec,
                             values.get(spec.name),
                             reused_cache=reused,
@@ -656,91 +853,90 @@ async def run_model(
                         resolved[spec.name] = value
             return {spec.name: resolved[spec.name] for spec in specs if spec.name in resolved}
 
+        group = digest(_upload_account_scope(client), "task", model_id)
         reused_cache: set[tuple[str, str]] = set()
-        payload = await build_payload(reused_cache)
+        quote_id: str | None = None
 
-        try:
-            quote = await _quote_within_limit(client, model_id, payload)
-        except SpicyApiError as error:
-            if not (_is_stale_upload_error(error) and _evict_cached_uploads(reused_cache)):
-                raise
-            log.info("SpicyAPI: cached reference upload rejected during quote; re-uploading inputs once")
-            _show(node_id, "Re-uploading inputs...")
-            reused_cache = set()
-            payload = await build_payload(reused_cache)
-            quote = await _quote_within_limit(client, model_id, payload)
+        async def quoted(payload: dict[str, Any], consequence: str = NOTHING_CHARGED) -> tuple[str, Decimal | None]:
+            nonlocal quote_id
+            quote = await _quote_within_limit(client, model_id, payload, consequence)
+            quote_id = quote.get("quoteId")
+            return str(quote.get("estimatedCost") or ""), _worst_case(quote)
 
-        estimated = str(quote.get("estimatedCost") or "")
-        _show(node_id, f"Submitting. Estimated {format_usd(estimated)}")
-
-        idempotency_key = str(uuid.uuid4())
-        try:
-            task = await client.create_task(
-                model_id,
-                payload,
-                idempotency_key=idempotency_key,
-                quote_id=quote.get("quoteId"),
-                expected_cost=estimated or None,
+        async def submit(run: PendingRun) -> None:
+            _show(node_id, f"Submitting. Estimated {format_usd(run.estimated)}")
+            await _submit(
+                client,
+                run,
+                client.create_task(
+                    model_id,
+                    run.payload,
+                    idempotency_key=run.key,
+                    quote_id=quote_id,
+                    expected_cost=run.estimated or None,
+                ),
             )
-        except SpicyApiError as error:
-            if error.code == 40901:
-                # The price moved between quote and submit: quote again and resend under the same
-                # key, so a task the server did accept is recovered rather than created twice.
-                quote = await _quote_within_limit(client, model_id, payload)
-                estimated = str(quote.get("estimatedCost") or "")
-                task = await client.create_task(
-                    model_id,
-                    payload,
-                    idempotency_key=idempotency_key,
-                    quote_id=quote.get("quoteId"),
-                    expected_cost=estimated or None,
-                )
-            elif _is_stale_upload_error(error) and _evict_cached_uploads(reused_cache):
-                log.info("SpicyAPI: cached reference upload rejected during submit; re-uploading inputs once")
+
+        run = await _claim_pending(client, group, rerun, node_id, build_payload)
+        collected = COLLECTED if run and run.created_id else ""
+        if run is None or run.throttled:
+            key = run.key if run else str(uuid.uuid4())
+            payload = await build_payload(client, reused_cache)
+            try:
+                estimated, worst = await quoted(payload)
+            except SpicyApiError as error:
+                if not (_is_stale_upload_error(error) and _evict_cached_uploads(reused_cache)):
+                    raise
+                log.info("SpicyAPI: cached reference upload rejected during quote; re-uploading inputs once")
                 _show(node_id, "Re-uploading inputs...")
-                payload = await build_payload(set())
-                quote = await _quote_within_limit(client, model_id, payload)
-                estimated = str(quote.get("estimatedCost") or "")
-                _show(node_id, f"Submitting. Estimated {format_usd(estimated)}")
-                task = await client.create_task(
-                    model_id,
-                    payload,
-                    idempotency_key=str(uuid.uuid4()),
-                    quote_id=quote.get("quoteId"),
-                    expected_cost=estimated or None,
+                reused_cache = set()
+                payload = await build_payload(client, reused_cache)
+                estimated, worst = await quoted(payload)
+            run = _pending_runs.add(
+                PendingRun("task", group, digest(group, payload, rerun), node_id, payload, key, estimated, worst)
+            )
+
+        with _until_delivered(run):
+            if not run.created_id:
+                if run.unclear:
+                    # Asking for it again creates it if it never was, so the limit still applies.
+                    _check_limit(run.worst, _unclear_note(run))
+                try:
+                    await submit(run)
+                except SpicyApiError as error:
+                    if error.code == 40901:
+                        # The price moved between quote and submit: quote again and resend under the same
+                        # key, so a task the server did accept is recovered rather than created twice.
+                        consequence = _unclear_note(run) if run.unclear else NOTHING_CHARGED
+                        run.estimated, run.worst = await quoted(run.payload, consequence)
+                        await submit(run)
+                    elif not run.unclear and _is_stale_upload_error(error) and _evict_cached_uploads(reused_cache):
+                        log.info("SpicyAPI: cached reference upload rejected during submit; re-uploading inputs once")
+                        _show(node_id, "Re-uploading inputs...")
+                        payload = await build_payload(client, set())
+                        run.restart(payload, *await quoted(payload))
+                        await submit(run)
+                    else:
+                        raise
+
+            def on_poll(record: dict[str, Any], elapsed: float) -> None:
+                state = str(record.get("state") or "")
+                label = {"queued": "Queued", "running": "Generating"}.get(state, state.capitalize())
+                _show(
+                    node_id,
+                    f"{label} {int(elapsed)}s. Estimated {format_usd(run.estimated)}\nTask {run.created_id}",
                 )
-            else:
-                raise
-        task_id = str(task.get("taskId") or "")
 
-        def on_poll(record: dict[str, Any], elapsed: float) -> None:
-            state = str(record.get("state") or "")
-            label = {"queued": "Queued", "running": "Generating"}.get(state, state.capitalize())
-            _show(node_id, f"{label} {int(elapsed)}s. Estimated {format_usd(estimated)}\nTask {task_id}")
-
-        timeout = float(model.get("taskTimeoutSeconds") or DEFAULT_TASK_TIMEOUT_SECONDS) + 300
-        try:
-            final = await client.wait_for_task(task_id, timeout_seconds=timeout, on_poll=on_poll)
-        except BaseException as error:
-            if type(error).__name__ == "InterruptProcessingException":
-                log.warning(
-                    "SpicyAPI: stopped waiting for task %s. It keeps running on SpicyAPI and is "
-                    "charged if it succeeds; its result stays available in the console logs.",
-                    task_id,
-                )
-                _show(node_id, f"Stopped waiting. Task {task_id} keeps running on SpicyAPI.")
-            raise
-        if final.get("state") != "succeeded":
-            _show(node_id, f"Failed: {final.get('errorCode') or final.get('state')}\nTask {task_id}")
-            raise SpicyTaskFailed(final)
-
-        _show(node_id, "Downloading result...")
-        outputs = await _collect_outputs(client, plan, final)
+            timeout = float(model.get("taskTimeoutSeconds") or DEFAULT_TASK_TIMEOUT_SECONDS) + 300
+            final = await client.wait_for_task(run.created_id, timeout_seconds=timeout, on_poll=on_poll)
+            _check_finished(run, final)
+            _show(node_id, "Downloading result...")
+            outputs = await _collect_outputs(client, plan, final)
         cost = final.get("cost")
         verb = "Charged" if final.get("settled") else "Held"
         _show(
             node_id,
-            f"Done in {int(time.monotonic() - started)}s. {verb} {format_usd(cost)}\nTask {task_id}",
+            f"{collected}Done in {int(time.monotonic() - started)}s. {verb} {format_usd(cost)}\nTask {run.created_id}",
         )
         return outputs
 
@@ -796,9 +992,8 @@ def make_model_node(model: dict[str, Any]) -> type[io.ComfyNode]:
 
     async def execute(cls: type[io.ComfyNode], **kwargs: Any) -> io.NodeOutput:
         unique_id = cls.hidden.unique_id if cls.hidden is not None else None
-        if needs_rerun_seed(specs):
-            kwargs.pop(RERUN_SEED, None)
-        outputs = await run_model(model, specs, plan, unique_id, kwargs)
+        rerun = kwargs.pop(RERUN_SEED, None) if needs_rerun_seed(specs) else None
+        outputs = await run_model(model, specs, plan, unique_id, kwargs, rerun=rerun)
         return io.NodeOutput(*outputs)
 
     return type(
@@ -809,6 +1004,62 @@ def make_model_node(model: dict[str, Any]) -> type[io.ComfyNode]:
 
 
 # -- Managed Workflows -----------------------------------------------------
+
+
+async def _collect_workflow_outputs(client: SpicyClient, final: dict[str, Any]) -> tuple[Any, Any]:
+    """The video and the images of a finished workflow; whichever it did not make is blocked."""
+    from comfy_execution.graph_utils import ExecutionBlocker
+
+    assets = output_assets(final)
+    video_asset = next((a for a in assets if str(a.get("mime") or "").startswith("video/") and a.get("url")), None)
+    image_assets = [a for a in assets if str(a.get("mime") or "").startswith("image/") and a.get("url")]
+
+    video_path: Path | None = None
+    try:
+        if video_asset is not None:
+            stream_to_disk = callable(getattr(client, "download_to_file", None)) and callable(
+                getattr(media, "decode_video_file", None)
+            )
+            if stream_to_disk:
+                video_coro = client.download_to_file(
+                    str(video_asset["url"]),
+                    directory=_download_temp_dir(),
+                    suffix=_suffix_for_mime(video_asset.get("mime"), ".mp4"),
+                )
+                if image_assets:
+                    video_path, image_blobs = await asyncio.gather(
+                        video_coro,
+                        _download_all(client, image_assets, "image/"),
+                    )
+                else:
+                    video_path = await video_coro
+                    image_blobs = []
+                video_out: Any = await asyncio.to_thread(media.decode_video_file, video_path)
+            else:
+                if image_assets:
+                    video_blob, image_blobs = await asyncio.gather(
+                        client.download(str(video_asset["url"])),
+                        _download_all(client, image_assets, "image/"),
+                    )
+                else:
+                    video_blob = await client.download(str(video_asset["url"]))
+                    image_blobs = []
+                video_out = await asyncio.to_thread(media.decode_video, video_blob)
+            images_out: Any = (
+                (await asyncio.to_thread(media.decode_images, image_blobs))[0]
+                if image_blobs
+                else ExecutionBlocker("This workflow preset returned a video; connect the video output.")
+            )
+        elif image_assets:
+            image_blobs = await _download_all(client, image_assets, "image/")
+            images_out = (await asyncio.to_thread(media.decode_images, image_blobs))[0]
+            video_out = ExecutionBlocker("This workflow preset returned an image; connect the images output.")
+        else:
+            raise ValueError(f"workflow {final.get('workflowId')} finished without downloadable image or video output")
+    except BaseException:
+        _cleanup_video_file(video_path)
+        raise
+    return video_out, images_out
 
 
 async def run_workflow_preset(
@@ -826,9 +1077,9 @@ async def run_workflow_preset(
     generate_audio: str = MODEL_DEFAULT,
     extra_options_json: str = "",
     node_id: str | None = None,
+    rerun: Any = None,
 ) -> list[Any]:
-    from comfy_execution.graph_utils import ExecutionBlocker
-
+    """Run one managed workflow and return the node's outputs. ``rerun`` is as for ``run_model``."""
     api_key, _ = config.get_api_key()
     if not api_key:
         raise ValueError(NO_KEY_MESSAGE)
@@ -838,7 +1089,7 @@ async def run_workflow_preset(
     async with SpicyClient(api_key, config.get_base_url(), interrupt_check=_interrupt_check) as client:
         _show(node_id, f"Preparing {preset}...")
 
-        async def build_payload(reused: set[tuple[str, str]]) -> dict[str, Any]:
+        async def build_payload(uploader: SpicyClient | None, reused: set[tuple[str, str]]) -> dict[str, Any]:
             resolved_media_url = str(media_url or "").strip()
             if expected_media == "image" and image is not None:
                 pictures = media.split_image_batch(image)
@@ -848,12 +1099,12 @@ async def run_workflow_preset(
                             "SpicyAPI: workflow '%s' takes one image; using the first of %d", preset, len(pictures)
                         )
                     resolved_media_url = await _encode_and_upload(
-                        client, media.encode_image, pictures[0], reused_cache=reused
+                        uploader, media.encode_image, pictures[0], reused_cache=reused
                     )
             elif expected_media == "video" and video is not None:
-                resolved_media_url = await _encode_and_upload(client, media.encode_video, video, reused_cache=reused)
+                resolved_media_url = await _encode_and_upload(uploader, media.encode_video, video, reused_cache=reused)
 
-            return build_workflow_input(
+            built = build_workflow_input(
                 preset,
                 prompt=prompt,
                 media_url=resolved_media_url,
@@ -865,100 +1116,47 @@ async def run_workflow_preset(
                 generate_audio=generate_audio,
                 extra_options_json=extra_options_json,
             )
+            # Put the upload itself back in place of its text, so that it is still known by its content.
+            return {name: resolved_media_url if value == resolved_media_url else value for name, value in built.items()}
 
+        group = digest(_upload_account_scope(client), "workflow", preset)
         reused_cache: set[tuple[str, str]] = set()
-        payload = await build_payload(reused_cache)
+        run = await _claim_pending(client, group, rerun, node_id, build_payload)
+        collected = COLLECTED if run and run.created_id else ""
+        if run is None or run.throttled:
+            key = run.key if run else str(uuid.uuid4())
+            payload = await build_payload(client, reused_cache)
+            run = _pending_runs.add(PendingRun("workflow", group, digest(group, payload, rerun), node_id, payload, key))
 
-        _show(node_id, f"Starting {preset}...")
-        try:
-            created = await client.run_workflow(preset, payload, idempotency_key=str(uuid.uuid4()))
-        except SpicyApiError as error:
-            if not (_is_stale_upload_error(error) and _evict_cached_uploads(reused_cache)):
-                raise
-            log.info("SpicyAPI: cached workflow upload rejected; re-uploading input once")
-            _show(node_id, "Re-uploading inputs...")
-            payload = await build_payload(set())
+        async def submit() -> None:
             _show(node_id, f"Starting {preset}...")
-            created = await client.run_workflow(preset, payload, idempotency_key=str(uuid.uuid4()))
-        workflow_id = str(created.get("workflowId") or "")
-        if not workflow_id:
-            raise SpicyApiError("workflow run started without returning a workflowId")
+            await _submit(client, run, client.run_workflow(preset, run.payload, idempotency_key=run.key))
 
-        def on_poll(record: dict[str, Any], elapsed: float) -> None:
-            _show(node_id, workflow_status_line(record, elapsed))
+        with _until_delivered(run):
+            if not run.created_id:
+                try:
+                    await submit()
+                except SpicyApiError as error:
+                    if run.unclear or not (_is_stale_upload_error(error) and _evict_cached_uploads(reused_cache)):
+                        raise
+                    log.info("SpicyAPI: cached workflow upload rejected; re-uploading input once")
+                    _show(node_id, "Re-uploading inputs...")
+                    run.restart(await build_payload(client, set()))
+                    await submit()
 
-        timeout = float(DEFAULT_TASK_TIMEOUT_SECONDS * 2)
-        try:
-            final = await client.wait_for_workflow(workflow_id, timeout_seconds=timeout, on_poll=on_poll)
-        except BaseException as error:
-            if type(error).__name__ == "InterruptProcessingException":
-                log.warning(
-                    "SpicyAPI: stopped waiting for workflow %s. Its current step keeps running on "
-                    "SpicyAPI; check progress in the console under Logs.",
-                    workflow_id,
-                )
-                _show(node_id, f"Stopped waiting. Workflow {workflow_id} may still be running.")
-            raise
+            def on_poll(record: dict[str, Any], elapsed: float) -> None:
+                _show(node_id, workflow_status_line(record, elapsed))
 
-        if final.get("state") != "succeeded":
-            _show(node_id, f"Failed: {final.get('errorCode') or final.get('state')}\nWorkflow {workflow_id}")
-            raise SpicyWorkflowFailed(final)
-
-        _show(node_id, "Downloading workflow result...")
-        assets = output_assets(final)
-        video_asset = next((a for a in assets if str(a.get("mime") or "").startswith("video/") and a.get("url")), None)
-        image_assets = [a for a in assets if str(a.get("mime") or "").startswith("image/") and a.get("url")]
-
-        video_path: Path | None = None
-        try:
-            if video_asset is not None:
-                stream_to_disk = callable(getattr(client, "download_to_file", None)) and callable(
-                    getattr(media, "decode_video_file", None)
-                )
-                if stream_to_disk:
-                    video_coro = client.download_to_file(
-                        str(video_asset["url"]),
-                        directory=_download_temp_dir(),
-                        suffix=_suffix_for_mime(video_asset.get("mime"), ".mp4"),
-                    )
-                    if image_assets:
-                        video_path, image_blobs = await asyncio.gather(
-                            video_coro,
-                            _download_all(client, image_assets, "image/"),
-                        )
-                    else:
-                        video_path = await video_coro
-                        image_blobs = []
-                    video_out: Any = await asyncio.to_thread(media.decode_video_file, video_path)
-                else:
-                    if image_assets:
-                        video_blob, image_blobs = await asyncio.gather(
-                            client.download(str(video_asset["url"])),
-                            _download_all(client, image_assets, "image/"),
-                        )
-                    else:
-                        video_blob = await client.download(str(video_asset["url"]))
-                        image_blobs = []
-                    video_out = await asyncio.to_thread(media.decode_video, video_blob)
-                images_out: Any = (
-                    (await asyncio.to_thread(media.decode_images, image_blobs))[0]
-                    if image_blobs
-                    else ExecutionBlocker("This workflow preset returned a video; connect the video output.")
-                )
-            elif image_assets:
-                image_blobs = await _download_all(client, image_assets, "image/")
-                images_out = (await asyncio.to_thread(media.decode_images, image_blobs))[0]
-                video_out = ExecutionBlocker("This workflow preset returned an image; connect the images output.")
-            else:
-                raise ValueError(f"workflow {workflow_id} finished without downloadable image or video output")
-        except BaseException:
-            _cleanup_video_file(video_path)
-            raise
+            timeout = float(DEFAULT_TASK_TIMEOUT_SECONDS * 2)
+            final = await client.wait_for_workflow(run.created_id, timeout_seconds=timeout, on_poll=on_poll)
+            _check_finished(run, final)
+            _show(node_id, "Downloading workflow result...")
+            video_out, images_out = await _collect_workflow_outputs(client, final)
 
         deliverable_url = first_asset_url(final)
         summary_json = json.dumps(final, ensure_ascii=False, indent=2)
-        _show(node_id, workflow_done_line(final, time.monotonic() - started))
-        return [video_out, images_out, deliverable_url, workflow_id, summary_json]
+        _show(node_id, collected + workflow_done_line(final, time.monotonic() - started))
+        return [video_out, images_out, deliverable_url, run.created_id, summary_json]
 
 
 class SpicyAPIWorkflowRun(io.ComfyNode):
@@ -1111,7 +1309,6 @@ class SpicyAPIWorkflowRun(io.ComfyNode):
         image: Any = None,
         video: Any = None,
     ) -> io.NodeOutput:
-        _ = seed
         unique_id = cls.hidden.unique_id if cls.hidden is not None else None
         outputs = await run_workflow_preset(
             preset=preset,
@@ -1127,6 +1324,7 @@ class SpicyAPIWorkflowRun(io.ComfyNode):
             generate_audio=generate_audio,
             extra_options_json=extra_options_json,
             node_id=unique_id,
+            rerun=seed,
         )
         return io.NodeOutput(*outputs)
 
@@ -1179,6 +1377,31 @@ class SpicyLoRA(io.ComfyNode):
 
 
 # -- Chat ------------------------------------------------------------------
+
+
+async def _ask(client: SpicyClient, body: dict[str, Any], node_id: str | None) -> dict[str, Any]:
+    """Ask once, and say what a lost answer means for the charge.
+
+    Unlike a task, an answer is not stored: the same key proves that it was asked before, but does not
+    bring the text back. So there is nothing to remember here, only something to tell.
+    """
+    key = str(uuid.uuid4())
+    note = (
+        f"The answer may have been charged (idempotency key {key}); the console logs ({CONSOLE_LOGS}) tell. It cannot "
+        "be fetched again: running the node again is a new request, charged on its own."
+    )
+    try:
+        return await client.chat_completion(body, idempotency_key=key)
+    except SpicyApiError as error:
+        error.idempotency_key = key
+        if error.maybe_accepted:
+            error.note = note
+        raise
+    except BaseException as error:
+        if _is_interrupt(error) and key in getattr(client, "open_keys", ()):
+            log.warning("SpicyAPI: stopped while waiting for a chat answer. %s", note)
+            _show(node_id, "Stopped. The answer may have been charged; asking again is a new request.")
+        raise
 
 
 def make_chat_node(chat_models: list[dict[str, Any]]) -> type[io.ComfyNode] | None:
@@ -1295,7 +1518,7 @@ def make_chat_node(chat_models: list[dict[str, Any]]) -> type[io.ComfyNode] | No
                 body = await build_body(reused_cache)
                 _show(node_id, "Asking...")
                 try:
-                    answer = await client.chat_completion(body, idempotency_key=str(uuid.uuid4()))
+                    answer = await _ask(client, body, node_id)
                 except SpicyApiError as error:
                     if not (_is_stale_upload_error(error) and _evict_cached_uploads(reused_cache)):
                         raise
@@ -1303,7 +1526,7 @@ def make_chat_node(chat_models: list[dict[str, Any]]) -> type[io.ComfyNode] | No
                     _show(node_id, "Re-uploading inputs...")
                     body = await build_body(set())
                     _show(node_id, "Asking...")
-                    answer = await client.chat_completion(body, idempotency_key=str(uuid.uuid4()))
+                    answer = await _ask(client, body, node_id)
             choices = answer.get("choices") or []
             message = (choices[0] or {}).get("message") if choices else None
             text = (message or {}).get("content") if isinstance(message, dict) else None
